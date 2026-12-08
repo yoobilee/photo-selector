@@ -360,9 +360,11 @@ describe('half-scale retry for undecidable photos', { timeout: 60_000 }, () => {
     }
   })
 
-  // 판정 규칙 5. 길게 끌린 흔들림에 잡음이 크면 수직 방향 윤곽도 잡음 기준을 넘지 못해 흔들림 근거가 성립하지 않았다(분석 불가).
-  // 1/2 크기에서는 잡음 몫을 빼고도 선명한 수직 방향 구역을 근거로 인정해 흔들림 의심이 된다. 분석 크기의 근거는 그대로다.
-  it('flags long shake with strong noise from half-scale shake evidence while the analysis-size evidence stays unchanged', () => {
+  // 판정 규칙 6(판정 규칙 5 되돌림). 길게 끌린 흔들림에 잡음이 크면 수직 방향 윤곽도 잡음 기준을 넘지 못해 두 크기 모두
+  // 흔들림 근거가 성립하지 않는다. 판정 규칙 5는 1/2 크기에서 잡음 몫을 빼고 이 장면을 흔들림 의심으로 찾았지만, 같은 경로가
+  // 실제 선명 사진의 평평한 한 방향 윤곽 구역을 흔들림 근거로 세어 되돌렸다(docs/sharpness-rule6-rollback.md).
+  // 놓친 흔들림을 선명으로 바꾸지 않고 분석 불가로 남기는지 확인한다.
+  it('leaves long shake with strong noise undecidable because weak cross-direction regions are not shake evidence at half scale', () => {
     for (const seed of CAUSE_SEEDS) {
       for (const [name, image] of [
         ['horizontal', addNoise(motionBlur(lensScene(seed), 25), 1.5, seed)],
@@ -371,8 +373,8 @@ describe('half-scale retry for undecidable photos', { timeout: 60_000 }, () => {
         const measurement = measureSharpness(image)
         expect(fullScaleOnly(measurement), `${name} seed ${seed}`).toBe('low-detail')
         expect(hasConsistentShake(measurement), `${name} seed ${seed}`).toBe(false)
-        expect(hasConsistentShake(measurement.halfScale!), `${name} seed ${seed}`).toBe(true)
-        expect([classifySharpness(measurement), estimateBlurCause(measurement)], `${name} seed ${seed}`).toEqual(['blurry', 'shake'])
+        expect(hasConsistentShake(measurement.halfScale!), `${name} seed ${seed}`).toBe(false)
+        expect(classifySharpness(measurement), `${name} seed ${seed}`).toBe('low-detail')
       }
     }
   })

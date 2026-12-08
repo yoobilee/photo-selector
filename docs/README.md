@@ -16,9 +16,10 @@
 | [iPhone 분석 불가 조사](sharpness-investigation.md) | 2026-11-08. 분석 불가 발생 경로, 합성 재현, 실제 사진 검증 절차 |
 | [공개 실제 사진 평가](sharpness-real-photo-evaluation.md) | 2026-11-09~10. 판정 규칙 3(1/2 크기 재판정) |
 | [브라우저 독립 축소](sharpness-browser-consistency.md) | 2026-11-13~15. 판정 규칙 4 |
-| [1/2 크기 흔들림 보완](sharpness-half-scale-shake.md) | 2026-11-17. 판정 규칙 5, iPhone Safari 확인 목록 |
+| [1/2 크기 흔들림 보완](sharpness-half-scale-shake.md) | 2026-11-17. 판정 규칙 5(2026-12-07 되돌림), iPhone Safari 확인 목록 |
 | [짧은 손떨림 한계](sharpness-short-shake-limits.md) | 2026-11-21. 짧은 실제 손떨림 미검출 원인 |
 | [상대 비교 평가(기각)](sharpness-similar-group-comparison.md) | 2026-11-21. 묶음 안 선명도 상대 비교 |
+| [판정 규칙 5 되돌림](sharpness-rule6-rollback.md) | 2026-12-07. 판정 규칙 6, 선명 사진 오탐 원인, 미사용 장면 검증 |
 
 평가 원본 사진·캐시는 저장소 밖 `DocumentsPhoto Selector Archiveevaluation-archive`에 있으며 저장소에 넣지 않습니다.
 
