@@ -12,6 +12,7 @@
 | [1/2 크기 흔들림 보완(판정 규칙 5)](sharpness-half-scale-shake.md) | 2026-11-17. 후보 비교, 채택 규칙, iPhone Safari 실기기 확인 목록 |
 | [짧은 손떨림 한계](sharpness-short-shake-limits.md) | 2026-11-21. RealBlur 짧은 손떨림 미검출 원인 |
 | [상대 비교 평가(기각)](sharpness-similar-group-comparison.md) | 2026-11-21. 비슷한 사진 묶음 안 선명도 상대 비교 추천 |
+| [판정 규칙 5 되돌림(판정 규칙 6)](sharpness-rule6-rollback.md) | 2026-12-07. 규칙 5 선명 사진 오탐 원인, 대안 비교, 미사용 RSBlur 장면 검증 |
 
 평가 원본 사진·캐시·결과는 저장소에 없고 개발 PC의 `DocumentsPhoto Selector Archiveevaluation-archive`에 있습니다. 자세한 재현 명령은 각 기록과 `scripts/blur-eval/`을 참고하세요.
 
@@ -104,6 +105,8 @@
 판정 규칙 4부터 같은 `version` 5에서 `classifierRevision`은 4이고 `settings.sharpConfirmFactor`(현재 2)를 함께 기록합니다. 사진별 필드와 CSV 열은 바뀌지 않았습니다. 판 3 결과와 직접 비교하지 않습니다.
 
 판정 규칙 5부터 같은 `version` 5에서 `classifierRevision`은 5입니다. 설정값·사진별 필드·CSV 열은 바뀌지 않았습니다(1/2 크기의 흔들림 근거는 판정에만 쓰고 내보내지 않습니다). 판 4 결과와 직접 비교하지 않습니다.
+
+판정 규칙 6부터 같은 `version` 5에서 `classifierRevision`은 6입니다. 판정은 판 4와 같지만(판 5의 1/2 크기 잡음 보정 경로를 되돌림) 기록을 섞지 않도록 판을 새로 씁니다. 설정값·사진별 필드·CSV 열은 바뀌지 않았습니다. 판 5 결과와 직접 비교하지 않습니다.
 
 `version` 4부터 JSON의 사진별 `directionScores`에 **가로·세로·대각선↘·대각선↙** 순서의 점수 4개를 기록합니다. 배열 안의 `null`은 그 방향을 판정하지 못했다는 뜻이며, 배열 자체가 `null`이면 측정하지 못했거나 아직 분석 중입니다. `hasUnjudgedDirection`과 분석 불가 사유도 함께 봅니다. CSV에는 같은 순서로 `directionScoreHorizontal`, `directionScoreVertical`, `directionScoreDiagonalDown`, `directionScoreDiagonalUp` 열을 기존 열 뒤에 추가하며 `null`은 빈 셀입니다. 기존 결과 필드는 유지하지만 파일을 읽는 도구는 버전·열 이름을 확인해야 합니다. 판정 규칙은 계속 판 2이며 점수·잡음·판정을 바꾸지 않았습니다. 표의 표시 항목은 유지하고 방향별 값은 내보낸 파일에서 확인합니다.
 
