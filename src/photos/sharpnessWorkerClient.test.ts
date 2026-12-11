@@ -5,6 +5,8 @@ import { SHARPNESS_ANALYSIS_TIMEOUT_MS, createSharpnessWorkerAnalyzer } from './
 import { createMeasurement } from '../test/measurements.ts'
 import { renderScene } from '../test/syntheticImages.ts'
 import { createPhotoFingerprint } from './photoFingerprint.ts'
+import { createDecodeBudget } from './decodeBudget.ts'
+import { createAnalysisQueue } from './sharpnessQueue.ts'
 
 // jsdom에는 Web Worker가 없으므로 메시지 주고받기만 흉내 내는 가짜 Worker를 쓴다.
 class FakeWorker extends EventTarget {
@@ -241,5 +243,97 @@ describe('createSharpnessWorkerAnalyzer', () => {
 
     await expect(analyzer.analyze(photo)).resolves.toEqual({ status: 'unavailable', reason: 'failed' })
     expect(workers).toHaveLength(0)
+  })
+})
+
+describe('Worker analysis behind the decode budget queue', () => {
+  const FAILED: SharpnessResult = { status: 'unavailable', reason: 'failed' }
+  const TELE_42MP = 7952 * 5304
+  const PHONE_12MP = 4032 * 3024
+  const named = (name: string) => new File([new Uint8Array([1])], name, { type: 'image/jpeg' })
+
+  function setup() {
+    const { workers, createWorker } = createWorkers()
+    const analyzer = createSharpnessWorkerAnalyzer({ createWorker })
+    const budget = createDecodeBudget(36_000_000)
+    const queue = createAnalysisQueue((file) => analyzer.analyze(file), FAILED, 2, budget)
+    const results = new Map<string, SharpnessResult>()
+    const add = (name: string, cost: number) => queue.enqueue(name, named(name), (result) => results.set(name, result), cost)
+    const sentTo = () =>
+      workers.flatMap((worker, index) =>
+        worker.requests.map(({ request }) => ({ worker: index, name: request.kind === 'file' ? (request.file as File).name : null })),
+      )
+    return { workers, budget, results, add, sentTo }
+  }
+
+  it('starts the 20 s limit when a photo reaches a worker, not while it waits for the budget', async () => {
+    vi.useFakeTimers()
+    try {
+      const { workers, budget, results, add, sentTo } = setup()
+      add('tele1', TELE_42MP)
+      add('tele2', TELE_42MP)
+      add('waits30s', PHONE_12MP)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(sentTo()).toEqual([{ worker: 0, name: 'tele1' }])
+
+      await vi.advanceTimersByTimeAsync(15_000)
+      workers[0]!.respond(0, { status: 'sharp' })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(sentTo().map(({ name }) => name)).toEqual(['tele1', 'tele2'])
+
+      await vi.advanceTimersByTimeAsync(15_000)
+      workers[0]!.respond(1, { status: 'sharp' })
+      await vi.advanceTimersByTimeAsync(0)
+      // 큐에서 30초 기다린 사진도 Worker에 전달된 뒤부터 20초를 쓴다.
+      expect(sentTo().map(({ name }) => name)).toEqual(['tele1', 'tele2', 'waits30s'])
+      await vi.advanceTimersByTimeAsync(19_999)
+      expect(workers.some((worker) => worker.terminated)).toBe(false)
+      workers[0]!.respond(2, { status: 'blurry', cause: 'shake' })
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(results.get('waits30s')).toEqual({ status: 'blurry', cause: 'shake' })
+      expect(results.get('tele1')).toEqual({ status: 'sharp' })
+      expect(results.get('tele2')).toEqual({ status: 'sharp' })
+      expect(budget.inUse()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('returns the budget after a timeout or a worker crash and continues on a new worker, ignoring late replies', async () => {
+    vi.useFakeTimers()
+    try {
+      const { workers, budget, results, add, sentTo } = setup()
+      add('stuck', TELE_42MP)
+      add('crashes', TELE_42MP)
+      add('next', PHONE_12MP)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(budget.holders()).toBe(1)
+
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(results.get('stuck')).toEqual({ status: 'unavailable', reason: 'timeout' })
+      expect(workers[0]!.terminated).toBe(true)
+      expect(sentTo()).toEqual([
+        { worker: 0, name: 'stuck' },
+        { worker: 1, name: 'crashes' },
+      ])
+      expect(budget.holders()).toBe(1)
+      // 종료된 Worker의 늦은 응답은 결과·예산에 영향이 없다.
+      workers[0]!.respond(0, { status: 'sharp' })
+
+      workers[1]!.crash()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(results.get('crashes')).toEqual({ status: 'unavailable', reason: 'failed' })
+      expect(sentTo().at(-1)).toEqual({ worker: 2, name: 'next' })
+      workers[2]!.respond(0, { status: 'sharp' })
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(results.get('stuck')).toEqual({ status: 'unavailable', reason: 'timeout' })
+      expect(results.get('next')).toEqual({ status: 'sharp' })
+      expect(budget.inUse()).toBe(0)
+      expect(budget.holders()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
