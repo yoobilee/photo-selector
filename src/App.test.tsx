@@ -47,11 +47,15 @@ const sharpnessBadgeOf = (name: string) =>
 const sharpnessReasonOf = (name: string) =>
   screen.getByRole('img', { name }).closest('li')?.querySelector('[data-testid="sharpness-reason"]')?.textContent ?? null
 
-// jsdom은 이미지를 디코딩하지 못하므로 미리보기 생성만 대체한다. 이름이 broken으로 시작하면 손상된 이미지로 취급한다.
+// jsdom은 이미지를 디코딩하지 못하므로 미리보기 생성만 대체한다. 이름이 broken으로 시작하면 손상된 이미지로 취급하고,
+// tele로 시작하면 42MP(7952×5304) 원본의 크기를 알려 준다.
 vi.mock('./photos/createPhotoThumbnail.ts', () => ({
   createPhotoThumbnail: vi.fn(async (file: Blob) => {
     if (file instanceof File && file.name.startsWith('broken')) {
       throw new Error('decode failed')
+    }
+    if (file instanceof File && file.name.startsWith('tele')) {
+      return { blob: new Blob(['thumbnail']), width: 7952, height: 5304 }
     }
     return { blob: new Blob(['thumbnail']), width: 40, height: 30 }
   }),
@@ -451,6 +455,27 @@ describe('App', () => {
       )
       expect(sharpnessBadgeOf('a.jpg')).toBe('분석 불가')
       expect(sharpnessBadgeOf('d.jpg')).toBe('흐림 의심')
+    })
+
+    it('analyzes a 42 MP photo alone, keeps the photo order and still analyzes small photos two at a time', async () => {
+      render(<App />)
+      selectFiles(['tele1', 'tele2', 'small1', 'small2', 'small3'].map((name, index) => createImageFile(`${name}.jpg`, 'jpeg', [index])))
+      await findGallery(5)
+
+      await waitFor(() => expect(analyzedNames()).toEqual(['tele1.jpg']))
+      // 잠시 기다려도 두 번째 42MP나 작은 사진이 함께 시작하지 않는다.
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 50)))
+      expect(analyzedNames()).toEqual(['tele1.jpg'])
+      await finishAnalysis('tele1.jpg', { status: 'sharp' })
+      await waitFor(() => expect(analyzedNames()).toEqual(['tele1.jpg', 'tele2.jpg']))
+      await finishAnalysis('tele2.jpg', { status: 'blurry', cause: 'shake' })
+      await waitFor(() => expect(analyzedNames()).toEqual(['tele1.jpg', 'tele2.jpg', 'small1.jpg', 'small2.jpg']))
+      await finishAnalysis('small1.jpg', { status: 'sharp' })
+      await finishAnalysis('small2.jpg', { status: 'sharp' })
+      await finishAnalysis('small3.jpg', { status: 'sharp' })
+
+      expect(sharpnessBadgeOf('tele2.jpg')).toBe('흔들림 의심')
+      expect(screen.getByRole('img', { name: 'tele1.jpg' })).toHaveAccessibleDescription('흐림 의심 없음')
     })
 
     it('ignores the result of a removed photo and never analyzes a removed waiting photo', async () => {

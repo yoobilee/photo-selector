@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { ANALYSIS_DECODE_BUDGET_PIXELS, createDecodeBudget, toDecodeCost } from '../photos/decodeBudget.ts'
 import type { Photo } from '../photos/photo.ts'
 import { createAnalysisQueue, type AnalysisQueue } from '../photos/sharpnessQueue.ts'
 import { createSharpnessWorkerAnalyzer, type SharpnessAnalyzer } from '../photos/sharpnessWorkerClient.ts'
@@ -19,10 +20,12 @@ export function usePhotoAnalysis<T>(
   // 마운트할 때의 선택과 실패값만 쓴다. 이후 바뀌어도 진행 중인 큐를 다시 만들지 않는다.
   const setupRef = useRef({ select, failed })
 
-  // 언마운트하면 대기 중인 분석을 버리고 Worker를 종료한다.
+  // 언마운트하면 대기 중인 분석을 버리고 Worker를 종료한다. 진행 중이던 분석은 종료된 Worker에서 실패로 끝나며 예산도 함께 돌려받는다.
+  // 원본 디코딩 화소 예산은 이 분석 큐 하나가 쓴다(미리보기 디코딩은 포함하지 않는다).
   useEffect(() => {
     const analyzer = createSharpnessWorkerAnalyzer()
-    const queue = createAnalysisQueue(setupRef.current.select(analyzer), setupRef.current.failed)
+    const budget = createDecodeBudget(ANALYSIS_DECODE_BUDGET_PIXELS)
+    const queue = createAnalysisQueue(setupRef.current.select(analyzer), setupRef.current.failed, undefined, budget)
     queueRef.current = queue
     return () => {
       queue.dispose()
@@ -41,13 +44,15 @@ export function usePhotoAnalysis<T>(
 
     for (const photo of photos) {
       if (resultsRef.current.has(photo.id) || queue.has(photo.id)) continue
+      // 미리보기를 만들 때 얻은 원본 크기를 그대로 쓴다. 크기를 얻으려고 원본을 다시 읽거나 디코딩하지 않는다.
+      const cost = toDecodeCost(photo.width, photo.height)
       queue.enqueue(photo.id, photo.source, (result) => {
         // 제거된 사진의 결과는 함께 정리한다. 사진 id는 다시 쓰이지 않는다.
         const next = new Map([...resultsRef.current].filter(([id]) => liveIdsRef.current.has(id)))
         next.set(photo.id, result)
         resultsRef.current = next
         setResults(next)
-      })
+      }, cost)
     }
   }, [photos])
 
