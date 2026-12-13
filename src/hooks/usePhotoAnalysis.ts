@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ANALYSIS_DECODE_BUDGET_PIXELS, createDecodeBudget, toDecodeCost } from '../photos/decodeBudget.ts'
+import { ANALYSIS_DECODE_BUDGET_PIXELS, createDecodeBudget } from '../photos/decodeBudget.ts'
 import type { Photo } from '../photos/photo.ts'
 import { createAnalysisQueue, type AnalysisQueue } from '../photos/sharpnessQueue.ts'
 import { createSharpnessWorkerAnalyzer, type SharpnessAnalyzer } from '../photos/sharpnessWorkerClient.ts'
@@ -44,8 +44,9 @@ export function usePhotoAnalysis<T>(
 
     for (const photo of photos) {
       if (resultsRef.current.has(photo.id) || queue.has(photo.id)) continue
-      // 미리보기를 만들 때 얻은 원본 크기를 그대로 쓴다. 크기를 얻으려고 원본을 다시 읽거나 디코딩하지 않는다.
-      const cost = toDecodeCost(photo.width, photo.height)
+      // 가져올 때 원본 파일 구조에서 정한 디코딩 화소 수를 쓴다. 표시 크기는 EXIF 해상도로 줄어 있을 수 있어 쓰지 않는다.
+      // 모르면(null) 혼자 분석한다. 크기를 얻으려고 원본을 다시 읽거나 디코딩하지 않는다.
+      const cost = photo.decodePixels
       queue.enqueue(photo.id, photo.source, (result) => {
         // 제거된 사진의 결과는 함께 정리한다. 사진 id는 다시 쓰이지 않는다.
         const next = new Map([...resultsRef.current].filter(([id]) => liveIdsRef.current.has(id)))

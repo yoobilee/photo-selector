@@ -61,6 +61,15 @@ vi.mock('./photos/createPhotoThumbnail.ts', () => ({
   }),
 }))
 
+// 테스트 파일은 이미지 구조가 없으므로 원본 구조 판독도 미리보기와 같은 크기를 알려 주도록 대체한다.
+// 실제 판독은 imageDecodeSize.test.ts, 실제 브라우저의 디코딩 비용과 동시 분석은 E2E(decodeBudget.spec.ts)에서 확인한다.
+vi.mock('./photos/imageDecodeSize.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./photos/imageDecodeSize.ts')>()),
+  readImageDecodeSize: vi.fn(async (file: Blob) =>
+    file instanceof File && file.name.startsWith('tele') ? { width: 7952, height: 5304 } : { width: 40, height: 30 },
+  ),
+}))
+
 function selectFiles(files: File[]) {
   fireEvent.change(screen.getByTestId('photo-file-input'), { target: { files } })
 }

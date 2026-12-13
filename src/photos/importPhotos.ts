@@ -1,5 +1,6 @@
 import { createPhotoThumbnail, type PhotoThumbnail } from './createPhotoThumbnail.ts'
 import { haveSameBytes } from './haveSameBytes.ts'
+import { readImageDecodeSize, toAnalysisDecodePixels, type ImageDecodeSize } from './imageDecodeSize.ts'
 import { detectImageFormat, type SupportedImageFormat } from './imageFormat.ts'
 import { releasePhoto, type Photo } from './photo.ts'
 
@@ -18,6 +19,8 @@ export interface ImportPhotosResult {
 
 export interface ImportPhotosOptions {
   createThumbnail?: (file: Blob) => Promise<PhotoThumbnail>
+  // 분석 디코딩 비용을 정하려고 원본 파일 구조에서 화소 크기를 읽는다. 읽지 못하면 null이다.
+  readDecodeSize?: (file: Blob) => Promise<ImageDecodeSize | null>
   onProgress?: (processed: number, total: number) => void
   // 중단되면 이미 만든 미리보기를 해제하고 빈 결과를 돌려준다.
   signal?: AbortSignal
@@ -46,10 +49,23 @@ async function isDuplicate(file: File, getKnownSources: () => readonly File[]): 
   return false
 }
 
+// 구조를 읽지 못해도 사진은 추가한다. 디코딩 비용을 모르는 사진은 분석 큐에서 혼자 분석한다.
+async function readDecodeSizeSafely(
+  file: File,
+  readDecodeSize: (file: Blob) => Promise<ImageDecodeSize | null>,
+): Promise<ImageDecodeSize | null> {
+  try {
+    return await readDecodeSize(file)
+  } catch {
+    return null
+  }
+}
+
 async function readPhoto(
   file: File,
   getKnownSources: () => readonly File[],
   createThumbnail: (file: Blob) => Promise<PhotoThumbnail>,
+  readDecodeSize: (file: Blob) => Promise<ImageDecodeSize | null>,
 ): Promise<ReadPhotoOutcome> {
   let format: SupportedImageFormat | null = null
   try {
@@ -60,6 +76,8 @@ async function readPhoto(
 
     // 원본 File을 그대로 디코딩해 표시용 미리보기만 만든다. HEIC도 원본을 변환하거나 대신 저장하지 않는다.
     const thumbnail = await createThumbnail(file)
+    // 미리보기를 만든 사진만 원본 앞부분을 읽어 분석 디코딩 크기를 정한다. 원본을 다시 디코딩하지 않는다.
+    const decodeSize = await readDecodeSizeSafely(file, readDecodeSize)
     return {
       kind: 'added',
       photo: {
@@ -68,6 +86,7 @@ async function readPhoto(
         format,
         width: thumbnail.width,
         height: thumbnail.height,
+        decodePixels: toAnalysisDecodePixels(decodeSize, thumbnail.width, thumbnail.height),
         thumbnailUrl: URL.createObjectURL(thumbnail.blob),
       },
     }
@@ -83,7 +102,7 @@ async function readPhoto(
 export async function importPhotos(
   files: readonly File[],
   getExistingPhotos: () => readonly Photo[],
-  { createThumbnail = createPhotoThumbnail, onProgress, signal }: ImportPhotosOptions = {},
+  { createThumbnail = createPhotoThumbnail, readDecodeSize = readImageDecodeSize, onProgress, signal }: ImportPhotosOptions = {},
 ): Promise<ImportPhotosResult> {
   const added: Photo[] = []
   const skipped: SkippedFile[] = []
@@ -92,7 +111,7 @@ export async function importPhotos(
   for (const [index, file] of files.entries()) {
     if (signal?.aborted) break
 
-    const outcome = await readPhoto(file, getKnownSources, createThumbnail)
+    const outcome = await readPhoto(file, getKnownSources, createThumbnail, readDecodeSize)
     if (outcome.kind === 'added') {
       added.push(outcome.photo)
     } else {

@@ -446,3 +446,174 @@ describe('createAnalysisQueue with a decode budget', () => {
     expect(checkedSteps).toBeGreaterThan(5000)
   })
 })
+
+describe('createAnalysisQueue cancellation before decoding starts', () => {
+  const startedNames = (calls: { file: Blob }[]) => calls.map((call) => (call.file as File).name)
+
+  function setup(withBudget = true) {
+    const { analyze, calls } = createControlledAnalyzer()
+    const budget = createDecodeBudget(36 * MP)
+    const queue = createAnalysisQueue(analyze, FAILED, 2, withBudget ? budget : undefined)
+    const results: string[] = []
+    const add = (name: string, cost?: number | null, onResult = (result: SharpnessResult): void => void results.push(`${name}:${result.status}`)) =>
+      queue.enqueue(name, file(name), onResult, cost)
+    const finish = async (name: string, result: SharpnessResult = SHARP) => {
+      calls.find((call) => (call.file as File).name === name)!.finish(result)
+      await settle()
+    }
+    return { analyze, calls, budget, queue, results, add, finish }
+  }
+
+  // 사진 목록 한 번의 갱신에서 여러 장을 지우면 훅은 cancel을 연달아 호출한다(usePhotoAnalysis).
+  it('does not decode a waiting photo that was moved up and removed in the same update', async () => {
+    const { calls, budget, queue, results, add, finish } = setup()
+    add('A', PHONE_12MP)
+    add('B', TELE_42MP)
+    add('C', PHONE_12MP)
+    await settle()
+    expect(startedNames(calls)).toEqual(['A'])
+
+    queue.cancel('B')
+    queue.cancel('C')
+    await settle()
+    expect(startedNames(calls)).toEqual(['A'])
+    expect(budget.inUse()).toBe(PHONE_12MP)
+    expect(budget.holders()).toBe(1)
+
+    await finish('A')
+    expect(startedNames(calls)).toEqual(['A'])
+    expect(results).toEqual(['A:sharp'])
+    expect(budget.inUse()).toBe(0)
+  })
+
+  it('still starts the photo behind when only the waiting head is removed', async () => {
+    const { calls, budget, queue, add, finish, results } = setup()
+    add('A', PHONE_12MP)
+    add('B', TELE_42MP)
+    add('C', PHONE_12MP)
+    await settle()
+
+    queue.cancel('B')
+    await settle()
+    // 12 MP 두 장은 예산(36 MP) 안이므로 C가 A와 함께 시작한다.
+    expect(startedNames(calls)).toEqual(['A', 'C'])
+    expect(budget.inUse()).toBe(2 * PHONE_12MP)
+    await finish('C')
+    await finish('A')
+    expect(results).toEqual(['C:sharp', 'A:sharp'])
+    expect(budget.inUse()).toBe(0)
+  })
+
+  it('gives the freed place to the next photo when the removed ones never started decoding', async () => {
+    const { calls, budget, queue, add, finish, results } = setup()
+    add('A', PHONE_12MP)
+    add('B', TELE_42MP)
+    add('C', PHONE_12MP)
+    add('D', PHONE_12MP)
+    await settle()
+
+    queue.cancel('B')
+    queue.cancel('C')
+    await settle()
+    expect(startedNames(calls)).toEqual(['A', 'D'])
+    expect(budget.inUse()).toBe(2 * PHONE_12MP)
+    await finish('D')
+    await finish('A')
+    expect(results).toEqual(['D:sharp', 'A:sharp'])
+    expect(budget.inUse()).toBe(0)
+    expect(budget.holders()).toBe(0)
+  })
+
+  it('skips decoding when a photo is cancelled right after its start is scheduled and returns its budget', async () => {
+    const { calls, budget, queue, add, finish, results } = setup()
+    add('X', TELE_42MP)
+    // enqueue 안에서 곧바로 시작이 예약되지만 실제 분석(디코딩)은 다음 마이크로태스크에서 호출된다.
+    expect(budget.holders()).toBe(1)
+    queue.cancel('X')
+    add('Y', PHONE_12MP)
+    await settle()
+
+    expect(startedNames(calls)).toEqual(['Y'])
+    expect(budget.inUse()).toBe(PHONE_12MP)
+    await finish('Y')
+    expect(results).toEqual(['Y:sharp'])
+    expect(budget.inUse()).toBe(0)
+    expect(queue.has('X')).toBe(false)
+  })
+
+  it('skips decoding when the queue is disposed right after a start is scheduled', async () => {
+    const { analyze, budget, queue, add, results } = setup()
+    add('X', PHONE_12MP)
+    add('Y', PHONE_12MP)
+    expect(budget.holders()).toBe(2)
+    queue.dispose()
+    await settle()
+
+    expect(analyze).not.toHaveBeenCalled()
+    expect(results).toEqual([])
+    expect(budget.inUse()).toBe(0)
+    expect(budget.holders()).toBe(0)
+  })
+
+  it('keeps the budget of a photo removed after its decoding started until the decoding ends', async () => {
+    const { calls, budget, queue, add, finish, results } = setup()
+    add('A', TELE_42MP)
+    add('B', PHONE_12MP)
+    await settle()
+    expect(startedNames(calls)).toEqual(['A'])
+
+    queue.cancel('A')
+    await settle()
+    // 디코딩이 이미 시작됐으므로 끝날 때까지 예산을 유지하고 다음 사진을 시작하지 않는다.
+    expect(budget.inUse()).toBe(36 * MP)
+    expect(budget.holders()).toBe(1)
+    expect(startedNames(calls)).toEqual(['A'])
+
+    await finish('A')
+    expect(results).toEqual([])
+    expect(startedNames(calls)).toEqual(['A', 'B'])
+  })
+
+  it('handles enqueue and cancel called from inside a result callback', async () => {
+    const { calls, budget, queue, add, finish, results } = setup()
+    add('A', PHONE_12MP, (result) => {
+      results.push(`A:${result.status}`)
+      // 결과를 받는 중에 새 사진 E를 넣고, 앞을 막던 C를 지워 E가 곧바로 시작되게 한 뒤 E도 지우고 F를 넣는다.
+      add('E', PHONE_12MP)
+      queue.cancel('C')
+      queue.cancel('E')
+      add('F', PHONE_12MP)
+    })
+    add('B', PHONE_12MP)
+    add('C', TELE_42MP)
+    await settle()
+    expect(startedNames(calls)).toEqual(['A', 'B'])
+
+    await finish('A')
+    // E는 시작이 예약된 직후 지워졌으므로 디코딩하지 않고, 비운 자리에 F가 들어간다.
+    expect(startedNames(calls)).toEqual(['A', 'B', 'F'])
+    expect(budget.inUse()).toBe(2 * PHONE_12MP)
+    await finish('B')
+    await finish('F')
+    expect(results).toEqual(['A:sharp', 'B:sharp', 'F:sharp'])
+    expect(budget.inUse()).toBe(0)
+    expect(budget.holders()).toBe(0)
+  })
+
+  it('also skips decoding a just-started photo in a queue without a budget and keeps the concurrency limit', async () => {
+    const { calls, queue, add, finish, results } = setup(false)
+    add('A', TELE_42MP)
+    add('B', TELE_42MP)
+    queue.cancel('B')
+    add('C', TELE_42MP)
+    add('D', TELE_42MP)
+    await settle()
+    // 예산이 없으면 크기와 관계없이 두 장씩 분석한다. 시작 직후 취소된 B 대신 C가 들어간다.
+    expect(startedNames(calls)).toEqual(['A', 'C'])
+    await finish('A')
+    expect(startedNames(calls)).toEqual(['A', 'C', 'D'])
+    await finish('C')
+    await finish('D')
+    expect(results).toEqual(['A:sharp', 'C:sharp', 'D:sharp'])
+  })
+})

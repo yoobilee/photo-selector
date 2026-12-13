@@ -11,6 +11,11 @@ import { createMeasurement } from '../test/measurements.ts'
 vi.mock('../photos/createPhotoThumbnail.ts', () => ({
   createPhotoThumbnail: vi.fn(async () => ({ blob: new Blob(['thumbnail']), width: 400, height: 300 })),
 }))
+// 테스트 파일은 이미지 구조가 없으므로 원본 구조 판독도 미리보기와 같은 크기를 알려 주도록 대체한다.
+vi.mock('../photos/imageDecodeSize.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../photos/imageDecodeSize.ts')>()),
+  readImageDecodeSize: vi.fn(async () => ({ width: 400, height: 300 })),
+}))
 
 // 실제 Worker 대신 테스트에서 직접 끝내는 분석기. 평가 도구는 measure(판정 + 측정값)만 써야 한다.
 const analyzer = vi.hoisted(() => ({

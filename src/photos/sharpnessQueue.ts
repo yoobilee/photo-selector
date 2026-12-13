@@ -47,8 +47,10 @@ export function createAnalysisQueue<T>(
     const release = budget?.acquire(job.cost)
     // analyze가 동기적으로 예외를 던져도 같은 실패 경로로 처리한다.
     // 성공·실패·시간 초과·Worker 오류 모두 analyze가 끝난 이 지점에서 예산을 돌려준다. 취소된 분석도 Worker가 디코딩을 끝낼 때까지 예산을 유지한다.
+    // 시작이 예약된 뒤 analyze를 호출하기 전에 취소되거나 큐가 버려지면(여러 장을 한 번에 제거하는 갱신 등) 디코딩을 시작하지 않는다.
+    // 아직 디코딩 전이므로 아래에서 예산을 곧바로 돌려줘도 안전하다.
     Promise.resolve()
-      .then(() => analyze(job.file))
+      .then(() => (job.cancelled || disposed ? failed : analyze(job.file)))
       .catch((): T => failed)
       .then((result) => {
         running.delete(job)

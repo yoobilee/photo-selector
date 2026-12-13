@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createImageFile, createTextFile, readBytes } from '../test/imageFiles.ts'
+import { baselineJpeg } from '../test/imageHeaders.ts'
 import { installObjectUrlTracker } from '../test/objectUrls.ts'
 import { importPhotos } from './importPhotos.ts'
 
@@ -283,5 +284,88 @@ describe('importPhotos', () => {
     expect(abortAfterFirst).toHaveBeenCalledTimes(1)
     expect(objectUrls.createObjectURL).toHaveBeenCalledTimes(1)
     expect(objectUrls.liveUrls.size).toBe(0)
+  })
+})
+
+describe('importPhotos decode cost', () => {
+  // 원본 구조 판독 자체는 imageDecodeSize.test.ts에서 확인한다. 여기서는 가져오기가 판독 결과를 표시 크기와 따로 보관하는지 본다.
+  let objectUrls: ReturnType<typeof installObjectUrlTracker>
+  const thumbnailOf = (width: number, height: number) => vi.fn(async () => ({ blob: new Blob(['thumbnail']), width, height }))
+
+  beforeEach(() => {
+    objectUrls = installObjectUrlTracker()
+  })
+
+  afterEach(() => {
+    objectUrls.restore()
+  })
+
+  it('keeps the display size of the preview and stores the decode cost from the file structure separately', async () => {
+    // 브라우저가 EXIF 해상도로 표시 크기를 줄인 6000×4000 JPEG
+    const readDecodeSize = vi.fn(async () => ({ width: 6000, height: 4000 }))
+    const result = await importPhotos([createImageFile('density.jpg', 'jpeg', [1])], () => [], {
+      createThumbnail: thumbnailOf(3000, 2000),
+      readDecodeSize,
+    })
+
+    expect(result.added[0]).toMatchObject({ width: 3000, height: 2000, decodePixels: 24_000_000 })
+    expect(readDecodeSize).toHaveBeenCalledWith(result.added[0]!.source)
+  })
+
+  it('never sets the decode cost below the display size', async () => {
+    const result = await importPhotos([createImageFile('a.jpg', 'jpeg', [1])], () => [], {
+      createThumbnail: thumbnailOf(4032, 3024),
+      readDecodeSize: async () => ({ width: 160, height: 120 }),
+    })
+
+    expect(result.added[0]).toMatchObject({ width: 4032, height: 3024, decodePixels: 4032 * 3024 })
+  })
+
+  it('adds the photo with an unknown decode cost when its structure cannot be read or reading fails', async () => {
+    const result = await importPhotos(
+      [createImageFile('unknown.jpg', 'jpeg', [1]), createImageFile('rejects.jpg', 'jpeg', [2]), createImageFile('throws.jpg', 'jpeg', [3])],
+      () => [],
+      {
+        createThumbnail: thumbnailOf(40, 30),
+        readDecodeSize: (file) => {
+          const name = (file as File).name
+          if (name === 'throws.jpg') throw new Error('read failed')
+          return name === 'rejects.jpg' ? Promise.reject(new Error('read failed')) : Promise.resolve(null)
+        },
+      },
+    )
+
+    expect(result.skipped).toEqual([])
+    expect(result.added.map((photo) => [photo.source.name, photo.width, photo.height, photo.decodePixels])).toEqual([
+      ['unknown.jpg', 40, 30, null],
+      ['rejects.jpg', 40, 30, null],
+      ['throws.jpg', 40, 30, null],
+    ])
+  })
+
+  it('reads the structure only of photos that are added', async () => {
+    const readDecodeSize = vi.fn<(file: Blob) => Promise<{ width: number; height: number }>>(async () => ({ width: 40, height: 30 }))
+    const first = await importPhotos([createImageFile('a.jpg', 'jpeg', [1])], () => [], { createThumbnail: fakeCreateThumbnail, readDecodeSize })
+    readDecodeSize.mockClear()
+
+    const result = await importPhotos(
+      [createImageFile('anim.gif', 'gif'), createImageFile('broken.jpg', 'jpeg', [9]), createImageFile('a-copy.jpg', 'jpeg', [1]), createImageFile('ok.png', 'png', [5])],
+      () => first.added,
+      { createThumbnail: fakeCreateThumbnail, readDecodeSize },
+    )
+
+    expect(result.added.map((photo) => photo.source.name)).toEqual(['ok.png'])
+    expect(readDecodeSize.mock.calls.map(([file]) => (file as File).name)).toEqual(['ok.png'])
+  })
+
+  it('reads the real file structure by default and leaves the original bytes unchanged', async () => {
+    const original = new File([baselineJpeg(6000, 4000)], 'camera.jpg', { type: 'image/jpeg' })
+    const bytesBefore = await readBytes(original)
+
+    const result = await importPhotos([original], () => [], { createThumbnail: thumbnailOf(3000, 2000) })
+
+    expect(result.added[0]).toMatchObject({ width: 3000, height: 2000, decodePixels: 24_000_000 })
+    expect(result.added[0]?.source).toBe(original)
+    await expect(readBytes(original)).resolves.toEqual(bytesBefore)
   })
 })
