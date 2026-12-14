@@ -5,6 +5,8 @@ import { SHARPNESS_ANALYSIS_TIMEOUT_MS, createSharpnessWorkerAnalyzer } from './
 import { createMeasurement } from '../test/measurements.ts'
 import { renderScene } from '../test/syntheticImages.ts'
 import { createPhotoFingerprint } from './photoFingerprint.ts'
+import { createDecodeBudget } from './decodeBudget.ts'
+import { createAnalysisQueue } from './sharpnessQueue.ts'
 
 // jsdom에는 Web Worker가 없으므로 메시지 주고받기만 흉내 내는 가짜 Worker를 쓴다.
 class FakeWorker extends EventTarget {
@@ -241,5 +243,225 @@ describe('createSharpnessWorkerAnalyzer', () => {
 
     await expect(analyzer.analyze(photo)).resolves.toEqual({ status: 'unavailable', reason: 'failed' })
     expect(workers).toHaveLength(0)
+  })
+})
+
+describe('Worker analysis behind the decode budget queue', () => {
+  const FAILED: SharpnessResult = { status: 'unavailable', reason: 'failed' }
+  const TELE_42MP = 7952 * 5304
+  const PHONE_12MP = 4032 * 3024
+  const named = (name: string) => new File([new Uint8Array([1])], name, { type: 'image/jpeg' })
+
+  function setup() {
+    const { workers, createWorker } = createWorkers()
+    const analyzer = createSharpnessWorkerAnalyzer({ createWorker })
+    const budget = createDecodeBudget(36_000_000)
+    const queue = createAnalysisQueue((file) => analyzer.analyze(file), FAILED, 2, budget)
+    const results = new Map<string, SharpnessResult>()
+    const add = (name: string, cost: number) => queue.enqueue(name, named(name), (result) => results.set(name, result), cost)
+    const sentTo = () =>
+      workers.flatMap((worker, index) =>
+        worker.requests.map(({ request }) => ({ worker: index, name: request.kind === 'file' ? (request.file as File).name : null })),
+      )
+    return { workers, budget, results, add, sentTo }
+  }
+
+  it('starts the 20 s limit when a photo reaches a worker, not while it waits for the budget', async () => {
+    vi.useFakeTimers()
+    try {
+      const { workers, budget, results, add, sentTo } = setup()
+      add('tele1', TELE_42MP)
+      add('tele2', TELE_42MP)
+      add('waits30s', PHONE_12MP)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(sentTo()).toEqual([{ worker: 0, name: 'tele1' }])
+
+      await vi.advanceTimersByTimeAsync(15_000)
+      workers[0]!.respond(0, { status: 'sharp' })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(sentTo().map(({ name }) => name)).toEqual(['tele1', 'tele2'])
+
+      await vi.advanceTimersByTimeAsync(15_000)
+      workers[0]!.respond(1, { status: 'sharp' })
+      await vi.advanceTimersByTimeAsync(0)
+      // 큐에서 30초 기다린 사진도 Worker에 전달된 뒤부터 20초를 쓴다.
+      expect(sentTo().map(({ name }) => name)).toEqual(['tele1', 'tele2', 'waits30s'])
+      await vi.advanceTimersByTimeAsync(19_999)
+      expect(workers.some((worker) => worker.terminated)).toBe(false)
+      workers[0]!.respond(2, { status: 'blurry', cause: 'shake' })
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(results.get('waits30s')).toEqual({ status: 'blurry', cause: 'shake' })
+      expect(results.get('tele1')).toEqual({ status: 'sharp' })
+      expect(results.get('tele2')).toEqual({ status: 'sharp' })
+      expect(budget.inUse()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('returns the budget after a timeout or a worker crash and continues on a new worker, ignoring late replies', async () => {
+    vi.useFakeTimers()
+    try {
+      const { workers, budget, results, add, sentTo } = setup()
+      add('stuck', TELE_42MP)
+      add('crashes', TELE_42MP)
+      add('next', PHONE_12MP)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(budget.holders()).toBe(1)
+
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(results.get('stuck')).toEqual({ status: 'unavailable', reason: 'timeout' })
+      expect(workers[0]!.terminated).toBe(true)
+      expect(sentTo()).toEqual([
+        { worker: 0, name: 'stuck' },
+        { worker: 1, name: 'crashes' },
+      ])
+      expect(budget.holders()).toBe(1)
+      // 종료된 Worker의 늦은 응답은 결과·예산에 영향이 없다.
+      workers[0]!.respond(0, { status: 'sharp' })
+
+      workers[1]!.crash()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(results.get('crashes')).toEqual({ status: 'unavailable', reason: 'failed' })
+      expect(sentTo().at(-1)).toEqual({ worker: 2, name: 'next' })
+      workers[2]!.respond(0, { status: 'sharp' })
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(results.get('stuck')).toEqual({ status: 'unavailable', reason: 'timeout' })
+      expect(results.get('next')).toEqual({ status: 'sharp' })
+      expect(budget.inUse()).toBe(0)
+      expect(budget.holders()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+// 알려진 한계(docs/architecture.md): 메인 스레드 디코딩은 중단할 수 없고 Worker 제한 시간 밖에 있다.
+// 끝나지 않으면 그 사진이 쥔 예산 때문에 큐 전체가 기다린다. 예산을 일찍 돌려주지 않는 대신, 늦게라도 끝나거나 실패하면 다시 진행해야 한다.
+describe('Main-thread preparation behind the decode budget queue', () => {
+  const FAILED: SharpnessResult = { status: 'unavailable', reason: 'failed' }
+  const TELE_42MP = 7952 * 5304
+  const PHONE_12MP = 4032 * 3024
+  const named = (name: string) => new File([new Uint8Array([1])], name, { type: 'image/jpeg' })
+  const image = (): GrayImage => ({ width: 2, height: 2, pixels: new Float32Array(4) })
+
+  function setup() {
+    const { workers, createWorker } = createWorkers()
+    // 이름이 stuck인 사진의 메인 스레드 준비만 테스트가 직접 끝낸다. 나머지는 곧바로 끝난다.
+    const stuck: { resolve: (image: GrayImage) => void; reject: (error: Error) => void }[] = []
+    const prepareOnMainThread = vi.fn((file: Blob) =>
+      (file as File).name === 'stuck'
+        ? new Promise<GrayImage>((resolve, reject) => stuck.push({ resolve, reject }))
+        : Promise.resolve(image()),
+    )
+    const analyzer = createSharpnessWorkerAnalyzer({ createWorker, prepareOnMainThread })
+    const budget = createDecodeBudget(36_000_000)
+    const queue = createAnalysisQueue((file) => analyzer.analyze(file), FAILED, 2, budget)
+    const results = new Map<string, SharpnessResult>()
+    const add = (name: string, cost: number) => queue.enqueue(name, named(name), (result) => results.set(name, result), cost)
+    const prepared = () => prepareOnMainThread.mock.calls.map(([file]) => (file as File).name)
+    const requests = () => workers.flatMap((worker) => worker.requests)
+    return { workers, stuck, analyzer, budget, queue, results, add, prepared, requests }
+  }
+
+  it('keeps the budget while a main-thread preparation has not finished, without applying the worker time limit', async () => {
+    vi.useFakeTimers()
+    try {
+      const { workers, stuck, budget, results, add, prepared, requests } = setup()
+      add('stuck', TELE_42MP)
+      add('next', PHONE_12MP)
+      await vi.advanceTimersByTimeAsync(60_000)
+
+      expect(prepared()).toEqual(['stuck'])
+      expect(requests()).toEqual([])
+      expect(results.size).toBe(0)
+      expect(budget.inUse()).toBe(36_000_000)
+      expect(budget.holders()).toBe(1)
+
+      // 늦게라도 끝나면 Worker로 보내고 그때부터 제한 시간을 잰다. 결과가 나오면 다음 사진이 이어서 진행한다.
+      stuck[0]!.resolve(image())
+      await vi.advanceTimersByTimeAsync(0)
+      expect(requests().map(({ request }) => request.kind)).toEqual(['pixels'])
+      workers[0]!.respond(0, { status: 'sharp' })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(results.get('stuck')).toEqual({ status: 'sharp' })
+      expect(prepared()).toEqual(['stuck', 'next'])
+      workers[0]!.respond(1, { status: 'sharp' })
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(results.get('next')).toEqual({ status: 'sharp' })
+      expect(budget.inUse()).toBe(0)
+      expect(budget.holders()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('resumes the queue when a main-thread preparation fails late', async () => {
+    vi.useFakeTimers()
+    try {
+      const { workers, stuck, budget, results, add, prepared } = setup()
+      add('stuck', TELE_42MP)
+      add('next', PHONE_12MP)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(budget.holders()).toBe(1)
+
+      stuck[0]!.reject(new Error('decode failed'))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(results.get('stuck')).toEqual(FAILED)
+      expect(prepared()).toEqual(['stuck', 'next'])
+      workers[0]!.respond(0, { status: 'sharp' })
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(results.get('next')).toEqual({ status: 'sharp' })
+      expect(budget.inUse()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the budget of a removed photo until its main-thread preparation ends, then drops its result', async () => {
+    vi.useFakeTimers()
+    try {
+      const { workers, stuck, budget, queue, results, add, prepared } = setup()
+      add('stuck', PHONE_12MP)
+      add('big', TELE_42MP)
+      await vi.advanceTimersByTimeAsync(0)
+      queue.cancel('stuck')
+      await vi.advanceTimersByTimeAsync(30_000)
+      // 지운 사진도 메인 스레드에서 아직 디코딩 중일 수 있으므로 42 MP 사진을 시작하지 않는다.
+      expect(prepared()).toEqual(['stuck'])
+      expect(budget.inUse()).toBe(PHONE_12MP)
+
+      stuck[0]!.resolve(image())
+      await vi.advanceTimersByTimeAsync(0)
+      workers[0]!.respond(0, { status: 'sharp' })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(results.has('stuck')).toBe(false)
+      expect(prepared()).toEqual(['stuck', 'big'])
+      workers[0]!.respond(1, { status: 'sharp' })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(results.get('big')).toEqual({ status: 'sharp' })
+      expect(budget.inUse()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not send late main-thread pixels to a worker after dispose and returns the budget when the preparation ends', async () => {
+    const { workers, stuck, analyzer, budget, queue, results, add } = setup()
+    add('stuck', TELE_42MP)
+    add('next', PHONE_12MP)
+    await vi.waitFor(() => expect(stuck).toHaveLength(1))
+    queue.dispose()
+    analyzer.dispose()
+
+    stuck[0]!.resolve(image())
+    await vi.waitFor(() => expect(budget.holders()).toBe(0))
+    expect(workers).toHaveLength(0)
+    expect(results.size).toBe(0)
+    expect(budget.inUse()).toBe(0)
   })
 })
