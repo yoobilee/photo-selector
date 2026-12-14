@@ -27,6 +27,7 @@ import {
   pngFile,
   riffChunk,
   u32be,
+  u32le,
   vp8lPayload,
   vp8Payload,
   vp8xPayload,
@@ -177,6 +178,58 @@ describe('readDecodeSizeFrom: JPEG', () => {
     const bytes = concatBytes([0xff, 0xd8], fill, jpegFrame(6000, 4000), jpegScan(), [0xff, 0xd9])
     await expect(sizeOf(bytes)).resolves.toBeNull()
   })
+
+  // 스캔 머리(SOS)는 길이 · 성분 수 Ns(1~4) · 성분마다 2바이트 · 스펙트럼·근사 3바이트로, 길이는 6 + 2·Ns다(T.81 B.2.3).
+  describe('scan header', () => {
+    const beforeScan = concatBytes([0xff, 0xd8], jpegFrame(6000, 4000))
+    const scanHeader = (components: number, length = 6 + 2 * components) => {
+      const payload = [components]
+      for (let index = 0; index < components; index += 1) payload.push(index + 1, 0)
+      payload.push(0, 0x3f, 0)
+      return jpegSegment(0xda, payload, length)
+    }
+
+    it.each([
+      ['only the scan marker remains', concatBytes(beforeScan, [0xff, 0xda])],
+      ['one byte of the scan length remains', concatBytes(beforeScan, [0xff, 0xda, 0x00])],
+      ['the scan header is cut', concatBytes(beforeScan, scanHeader(1).subarray(0, 7))],
+      ['the scan header is cut before its last byte', concatBytes(beforeScan, scanHeader(3).subarray(0, 13))],
+      ['the scan length is below the smallest header', concatBytes(beforeScan, jpegSegment(0xda, [], 2))],
+      ['the scan length does not match its components', concatBytes(beforeScan, scanHeader(1, 10), [0, 0], [0x12, 0x34])],
+      ['the scan has no components', concatBytes(beforeScan, scanHeader(0), [0x12, 0x34])],
+      ['the scan has more than four components', concatBytes(beforeScan, scanHeader(5), [0x12, 0x34])],
+    ])('returns null when %s', async (_, bytes) => {
+      await expect(sizeOf(bytes)).resolves.toBeNull()
+    })
+
+    it.each([
+      ['one component', 1],
+      ['three components', 3],
+      ['four components', 4],
+    ])('accepts a complete scan header with %s', async (_, components) => {
+      const bytes = concatBytes(beforeScan, scanHeader(components), [0x12, 0x34, 0xff, 0xd9])
+      await expect(sizeOf(bytes)).resolves.toEqual({ width: 6000, height: 4000 })
+    })
+
+    // 판독은 파일 전체의 무결성을 보지 않는다. 스캔 머리까지만 확인하고 압축 데이터와 EOI는 읽지 않는다.
+    it('accepts a complete scan header that ends the file', async () => {
+      await expect(sizeOf(concatBytes(beforeScan, scanHeader(3)))).resolves.toEqual({ width: 6000, height: 4000 })
+    })
+
+    it('reads a scan header that crosses the end of the first read, within the limits', async () => {
+      const first = DECODE_SIZE_READ_LIMITS.firstReadBytes
+      const head = concatBytes([0xff, 0xd8], jpegFrame(6000, 4000))
+      // 스캔 표식이 첫 읽기의 마지막 4바이트에 오도록 앞을 채운다(채움 세그먼트 4바이트 + 내용).
+      const filler = jpegSegment(0xfe, new Uint8Array(first - head.length - 4 - 4))
+      const bytes = concatBytes(head, filler, scanHeader(3), new Uint8Array(100))
+      expect(bytes[first - 4]).toBe(0xff)
+      expect(bytes[first - 3]).toBe(0xda)
+      const { source, reads } = recordingSource(bytes)
+      await expect(readDecodeSizeFrom(source)).resolves.toEqual({ width: 6000, height: 4000 })
+      expect(reads).toHaveLength(2)
+      expectWithinReadLimits(reads)
+    })
+  })
 })
 
 describe('readDecodeSizeFrom: PNG', () => {
@@ -271,6 +324,44 @@ describe('readDecodeSizeFrom: WebP', () => {
 
   it('returns null when a chunk runs past the RIFF size', async () => {
     await expect(sizeOf(webpFile(riffChunk('VP8 ', vp8Payload(400, 300), 4000)))).resolves.toBeNull()
+  })
+
+  // 홀수 길이 청크 뒤에는 채움 1바이트가 RIFF 범위 안에 있어야 한다(RIFF 컨테이너 명세).
+  describe('odd chunk padding', () => {
+    const unpadded = (type: string, payload: Uint8Array) => concatBytes(ascii(type), u32le(payload.length), payload)
+    const oddVp8 = () => concatBytes(vp8Payload(400, 300), [0])
+
+    it('builds odd-length image chunks for these cases', () => {
+      expect(vp8lPayload(400, 300).length % 2).toBe(1)
+      expect(oddVp8().length % 2).toBe(1)
+    })
+
+    it.each([
+      ['a lossless (VP8L) chunk', () => webpFile(unpadded('VP8L', vp8lPayload(400, 300)))],
+      ['a lossy (VP8) chunk', () => webpFile(unpadded('VP8 ', oddVp8()))],
+      ['an extended image chunk', () => webpFile(riffChunk('VP8X', vp8xPayload(400, 300)), unpadded('VP8L', vp8lPayload(400, 300)))],
+    ])('returns null when the padding byte of %s lies outside the RIFF size', async (_, build) => {
+      await expect(sizeOf(build())).resolves.toBeNull()
+    })
+
+    it('returns null when the padding byte is outside a RIFF size that is shorter than the file', async () => {
+      const chunk = unpadded('VP8L', vp8lPayload(400, 300))
+      const body = concatBytes(ascii('WEBP'), chunk)
+      const bytes = concatBytes(ascii('RIFF'), u32le(body.length), body, [0])
+      await expect(sizeOf(bytes)).resolves.toBeNull()
+    })
+
+    it.each([
+      ['a lossless (VP8L) chunk', () => webpFile(riffChunk('VP8L', vp8lPayload(400, 300)))],
+      ['a lossy (VP8) chunk', () => webpFile(riffChunk('VP8 ', oddVp8()))],
+      ['an even-length lossy chunk without padding', () => webpFile(riffChunk('VP8 ', vp8Payload(400, 300)))],
+      [
+        'an image after odd-length metadata chunks',
+        () => webpFile(riffChunk('VP8X', vp8xPayload(400, 300)), riffChunk('ICCP', new Uint8Array(457)), riffChunk('VP8L', vp8lPayload(400, 300))),
+      ],
+    ])('reads %s with its padding inside the RIFF size', async (_, build) => {
+      await expect(sizeOf(build())).resolves.toEqual({ width: 400, height: 300 })
+    })
   })
 })
 

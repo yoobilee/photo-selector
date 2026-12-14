@@ -131,9 +131,12 @@ const JPEG_FRAME_MARKERS = new Set([0xc0, 0xc1, 0xc2, 0xc3, 0xc9, 0xca, 0xcb])
 const isSkippedJpegSegment = (marker: number) =>
   marker === 0xc4 || marker === 0xcc || marker === 0xdb || marker === 0xdd || (marker >= 0xe0 && marker <= 0xef) || marker === 0xfe
 const JPEG_START_OF_SCAN = 0xda
+// 스캔 머리의 성분 수(Ns)는 1~4이고 길이는 6 + 2·Ns다(T.81 B.2.3).
+const JPEG_MAX_SCAN_COMPONENTS = 4
 
 // 첫 스캔(SOS)까지 세그먼트를 따라가며 프레임 헤더를 하나만 찾는다. 그 밖의 표식(계층형 프레임·DHP·EXP·DNL·RST·SOI·EOI·예약)이나
 // 프레임 중복, 스캔 전 파일 끝은 디코더가 거부하거나 크기를 하나로 정할 수 없는 구조이므로 null이다.
+// 스캔 머리가 잘렸거나 길이가 성분 수와 맞지 않아도 null이다. 압축 데이터와 EOI는 확인하지 않는다(파일 전체 검사가 아니다).
 async function readJpegSize(reader: LimitedReader): Promise<ImageDecodeSize | null> {
   let offset = 2
   let fillBytes = 0
@@ -152,7 +155,7 @@ async function readJpegSize(reader: LimitedReader): Promise<ImageDecodeSize | nu
       if (fillBytes > LIMITS.maxFillBytes) return null
       offset += 1
     }
-    if (marker === JPEG_START_OF_SCAN) return frame
+    if (marker === JPEG_START_OF_SCAN) return frame && (await hasCompleteScanHeader(reader, offset)) ? frame : null
     const isFrame = JPEG_FRAME_MARKERS.has(marker)
     if (!isFrame && !isSkippedJpegSegment(marker)) return null
 
@@ -174,6 +177,16 @@ async function readJpegSize(reader: LimitedReader): Promise<ImageDecodeSize | nu
     offset += length
   }
   return null
+}
+
+// offset은 스캔 머리의 길이 필드 위치다.
+async function hasCompleteScanHeader(reader: LimitedReader, offset: number): Promise<boolean> {
+  const start = await reader.bytesAt(offset, 3)
+  if (!start) return false
+  const length = u16be(start, 0)
+  const components = start[2]!
+  if (components === 0 || components > JPEG_MAX_SCAN_COMPONENTS || length !== 6 + 2 * components) return false
+  return (await reader.bytesAt(offset, length)) !== null
 }
 
 // ---------- PNG ----------
@@ -240,7 +253,9 @@ async function readWebpSize(reader: LimitedReader): Promise<ImageDecodeSize | nu
     const size = u32le(header, 4)
     const dataStart = offset + 8
     const dataEnd = dataStart + size
-    if (dataEnd > riffEnd) return null
+    // 홀수 길이 청크는 채움 1바이트까지 RIFF 범위 안에 있어야 한다. 채움 값은 확인하지 않는다.
+    const paddedEnd = dataEnd + (size % 2)
+    if (paddedEnd > riffEnd) return null
 
     if (type === 'VP8 ' || type === 'VP8L') {
       const data = await reader.bytesAt(dataStart, Math.min(size, 10))
@@ -258,8 +273,8 @@ async function readWebpSize(reader: LimitedReader): Promise<ImageDecodeSize | nu
     } else if (type === 'ANIM' || type === 'ANMF') {
       return null
     }
-    // ICCP·ALPH·EXIF·XMP 등은 건너뛴다. 청크 내용은 짝수 길이로 채워진다.
-    offset = dataEnd + (size % 2)
+    // ICCP·ALPH·EXIF·XMP 등은 건너뛴다.
+    offset = paddedEnd
   }
   return null
 }
