@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, readdirSync, unlinkSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, readdirSync, unlinkSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { localFixture, pr28Report, pr40FinalReport, pr40FinalJobLog, cleanJobLog } from './review-local-fixture.mjs';
 import { runPluginPublication } from './review-plugin-cli.mjs';
 import { runAttentionCli, attentionFailureMessage } from './review-attention-cli.mjs';
@@ -719,12 +719,15 @@ test('같은 보관 폴더에 근거·결정이 바뀔 때마다 버전별 사�
   s.decide(() => ({ disposition: 'false-positive', reason: '관리자 확인' }));
   const third = await run();
   unchanged();
-  // 각 보관 묶음은 근거 목록·결정 파일 hash로 식별하고, 묶음의 파일 목록과 hash가 실제 사본과 같다.
-  const snapshots = readdirSync(directory).filter(name => /^snapshot-[a-f0-9]{12}-[a-f0-9]{12}\.json$/.test(name));
+  // 각 보관 묶음은 근거 목록·결정 파일 hash와 snapshot 내용 hash로 식별하고, 묶음의 파일 목록과 hash가 실제 사본과 같다.
+  const snapshots = readdirSync(directory).filter(name => /^snapshot-[a-f0-9]{12}-[a-f0-9]{12}-[a-f0-9]{16}\.json$/.test(name));
   assert.equal(snapshots.length, 3);
   for (const out of [first, second, third]) {
-    const name = `snapshot-${out.evidence.evidenceListHash.slice(0, 12)}-${out.evidence.decisionsHash.slice(0, 12)}.json`;
-    const manifest = JSON.parse(readFileSync(join(directory, name), 'utf8'));
+    const name = basename(out.archive.snapshot);
+    assert.ok(name.startsWith(`snapshot-${out.evidence.evidenceListHash.slice(0, 12)}-${out.evidence.decisionsHash.slice(0, 12)}-`), name);
+    const content = readFileSync(join(directory, name), 'utf8');
+    assert.ok(name.endsWith(`-${sha256(content).slice(0, 16)}.json`), name);
+    const manifest = JSON.parse(content);
     assert.equal(manifest.evidenceListHash, out.evidence.evidenceListHash);
     assert.equal(manifest.decisionsHash, out.evidence.decisionsHash);
     for (const item of manifest.files) assert.equal(sha256(readFileSync(join(directory, item.name), 'utf8')), item.sha256, item.name);
@@ -769,4 +772,234 @@ test('보관 중 다른 실행·부분 저장 실패가 있으면 기존 사본�
   // 실패 뒤 다시 실행하면 정상 보관된다.
   await s.draft('--archive', archive);
   for (const [name, content] of Object.entries(kept)) if (name !== 'SHA256SUMS.txt') assert.equal(readFileSync(join(directory, name), 'utf8'), content);
+});
+
+// ---- PR #48 head bd7d3b4 native 리뷰 Medium(보관 snapshot 이름 충돌)과 관리자 전체 흐름 ----------------------------------
+
+const snapshotNames = directory => readdirSync(directory).filter(name => /^snapshot-.+\.json$/.test(name)).sort();
+// 보관 폴더의 모든 snapshot이 실제 사본과 맞고, 체크섬 파일이 폴더의 모든 사본과 맞는지 확인한다.
+const assertArchiveConsistent = directory => {
+  const sums = readFileSync(join(directory, 'SHA256SUMS.txt'), 'utf8').trim().split('\n').map(line => line.split('  '));
+  const listed = new Set(sums.map(([, name]) => name));
+  for (const name of readdirSync(directory)) if (name !== 'SHA256SUMS.txt') assert.ok(listed.has(name), `체크섬에 없음: ${name}`);
+  for (const [hash, name] of sums) assert.equal(sha256(readFileSync(join(directory, name), 'utf8')), hash, name);
+  for (const name of snapshotNames(directory)) {
+    const manifest = JSON.parse(readFileSync(join(directory, name), 'utf8'));
+    for (const item of manifest.files) assert.equal(sha256(readFileSync(join(directory, item.name), 'utf8')), item.sha256, `${name}: ${item.name}`);
+  }
+};
+const assertKept = (directory, kept) => {
+  for (const [name, content] of Object.entries(kept)) if (name !== 'SHA256SUMS.txt') assert.equal(readFileSync(join(directory, name), 'utf8'), content, name);
+};
+
+test('초안 보관 뒤 같은 폴더에 --confirm --archive를 해도 snapshot이 충돌하지 않음', async t => {
+  const s = await setup(t);
+  await s.publish();
+  const archive = mkdtempSync(join(tmpdir(), 'review-dispositions-archive-'));
+  t.after(() => rmSync(archive, { recursive: true, force: true }));
+  const draft = await s.draft('--external', s.externalRecord('cli', { findings: [cliFinding('F1', 'low', 'A')] }), '--archive', archive);
+  const { directory } = s.cliOut.at(-1).archive;
+  const kept = folder(directory);
+  assert.equal(await s.attention('--confirm', s.post(draft), '--archive', archive), 0, s.cliErr.at(-1));
+  assertKept(directory, kept);
+  assert.equal(snapshotNames(directory).length, 2);
+  assertArchiveConsistent(directory);
+});
+
+test('같은 근거·결정에서 보관 자료가 더해지거나 바뀌면 다른 snapshot, 순서만 다르면 같은 snapshot', async t => {
+  const { archiveMaterials } = await import('./review-dispositions.mjs');
+  const archive = mkdtempSync(join(tmpdir(), 'review-dispositions-archive-'));
+  const inputs = mkdtempSync(join(tmpdir(), 'review-dispositions-input-'));
+  t.after(() => { rmSync(archive, { recursive: true, force: true }); rmSync(inputs, { recursive: true, force: true }); });
+  const target = { repository: 'owner/repo', number: 1, base: 'b'.repeat(40), head: 'c'.repeat(40) };
+  const evidence = { reviews: [], paths: { gitDir: inputs, registry: join(inputs, 'no-registry.json') }, listHash: 'a'.repeat(64), list: { format: 'test' } };
+  const file = (name, content) => { writeFileSync(join(inputs, name), content); return { path: join(inputs, name) }; };
+  const draftA = file('draft-a.md', 'A\n'); const jobLog = file('job-log.json', '{}\n'); const draftB = file('draft-b.md', 'B\n');
+  const run = extra => archiveMaterials({ archiveDir: archive, target, evidence, decisions: { path: null, hash: null }, extra, files: nodeFiles });
+  const first = run([draftA]);
+  const kept = folder(first.directory);
+  const added = run([draftA, jobLog]); // 같은 단계에서 자료가 더해짐(예: job 로그 사본)
+  const reordered = run([jobLog, draftA]); // 순서만 다름
+  const changed = run([draftB, jobLog]); // 같은 단계에서 자료가 바뀜(내용이 바뀐 초안은 이름도 다름)
+  assert.equal(reordered.snapshot, added.snapshot);
+  assert.ok(reordered.files.every(item => item.state === 'reused'));
+  assert.equal(new Set([first.snapshot, added.snapshot, changed.snapshot]).size, 3);
+  assert.equal(snapshotNames(first.directory).length, 3);
+  const listed = result => JSON.parse(readFileSync(result.snapshot, 'utf8')).files.map(item => item.name);
+  assert.deepEqual(listed(added), ['draft-a.md', 'evidence-list-aaaaaaaaaaaa.json', 'job-log.json']);
+  assert.deepEqual(listed(changed), ['draft-b.md', 'evidence-list-aaaaaaaaaaaa.json', 'job-log.json']);
+  assertKept(first.directory, kept);
+  assertArchiveConsistent(first.directory);
+});
+
+test('결정 파일의 줄바꿈만 바뀌어도(같은 결정 hash) 보관 사본이 충돌하지 않음', async t => {
+  const s = await setup(t);
+  await s.publish();
+  const archive = mkdtempSync(join(tmpdir(), 'review-dispositions-archive-'));
+  t.after(() => rmSync(archive, { recursive: true, force: true }));
+  await s.draft('--external', s.externalRecord('cli', { findings: [cliFinding('F1', 'low', 'A')] }));
+  s.decide(() => ({ disposition: 'false-positive', reason: '관리자 확인' }));
+  const lf = readFileSync(s.decisionsPath(), 'utf8');
+  await s.draft('--archive', archive);
+  const first = s.cliOut.at(-1);
+  const kept = folder(first.archive.directory);
+  // 관리자가 다른 편집기로 저장해 줄바꿈만 CRLF가 됨. 결정 hash(보고서 marker)는 줄바꿈을 정규화하므로 같다.
+  writeFileSync(s.decisionsPath(), lf.replace(/\n/g, '\r\n'));
+  await s.draft('--archive', archive);
+  const second = s.cliOut.at(-1);
+  assert.equal(second.evidence.decisionsHash, first.evidence.decisionsHash);
+  assertKept(first.archive.directory, kept);
+  const copies = readdirSync(first.archive.directory).filter(name => name.startsWith('decisions-')).map(name => readFileSync(join(first.archive.directory, name), 'utf8'));
+  assert.deepEqual(copies.sort(), [lf, lf.replace(/\n/g, '\r\n')].sort());
+  assertArchiveConsistent(first.archive.directory);
+});
+
+test('이전 형식 보관 폴더(고정 이름 등록부 사본·근거/결정 hash 이름 snapshot)에 이어서 보관해도 기존 사본을 바꾸지 않음', async t => {
+  const s = await setup(t);
+  await s.publish();
+  const archive = mkdtempSync(join(tmpdir(), 'review-dispositions-archive-'));
+  t.after(() => rmSync(archive, { recursive: true, force: true }));
+  await s.draft('--external', s.externalRecord('cli', { findings: [cliFinding('F1', 'low', 'A')] }));
+  const { evidenceListHash, decisionsHash } = s.cliOut.at(-1).evidence;
+  const directory = join(archive, `pr1-${s.target.head.slice(0, 12)}`);
+  mkdirSync(directory);
+  const old = {
+    [registryFileName({ repository: 'owner/repo', number: 1 })]: '{"format":"old registry copy"}\n',
+    [`snapshot-${evidenceListHash.slice(0, 12)}-${decisionsHash.slice(0, 12)}.json`]: '{"format":"photo-selector-review-archive-snapshot:v1","files":[]}\n',
+  };
+  for (const [name, content] of Object.entries(old)) writeFileSync(join(directory, name), content);
+  writeFileSync(join(directory, 'SHA256SUMS.txt'), `${Object.entries(old).map(([name, content]) => `${sha256(content)}  ${name}`).sort().join('\n')}\n`);
+  await s.draft('--archive', archive);
+  assertKept(directory, old);
+  assertArchiveConsistent(directory);
+});
+
+test('관리자 전체 흐름(실제 CLI 진입점): 차단·자동 초안 → 외부 리뷰 등록 → 결정 → 보고서 게시 → 같은 폴더에 초안·확인 문구 보관과 반복 실행', async t => {
+  const s = await setup(t);
+  const archive = mkdtempSync(join(tmpdir(), 'review-dispositions-archive-'));
+  t.after(() => rmSync(archive, { recursive: true, force: true }));
+  // 1. native 리뷰가 job 명령 실패로 차단되고 wrapper가 자동 초안을 만든다. 이전 HEAD native Medium을 더한 뒤 wrapper를 다시 실행해도 리뷰를 새로 부르지 않는다.
+  await s.publish();
+  s.priorNative({ head: h1, report: 'Findings:\n- [P2] Missing bound — src/a.ts:3' });
+  await s.publish();
+  assert.equal(s.calls.reviews, 1);
+  const wrapper = s.outputs.at(-1).adminDraft;
+  assert.equal(wrapper.state, 'ready'); assert.equal(wrapper.evidence.decisionsState, 'template-created');
+  const originals = Object.fromEntries(readdirSync(s.directory).filter(name => /^photo-selector-review-[a-f0-9]{64}\.json(\.job-log\.json)?$/.test(name))
+    .map(name => [name, readFileSync(join(s.directory, name), 'utf8')]));
+  assert.equal(Object.keys(originals).length, 3);
+  // 2. review:attention은 자동 초안과 같은 근거로 같은 결정 파일을 쓴다.
+  await s.draft('--archive', archive);
+  assert.equal(s.cliOut.at(-1).evidence.evidenceListHash, wrapper.evidence.evidenceListHash);
+  const { directory } = s.cliOut.at(-1).archive;
+  const stage2 = folder(directory);
+  // 3. 외부 리뷰 등록: 근거가 바뀌어 기존 결정 파일은 그대로 두고 새 템플릿을 만든 뒤 멈춘다.
+  const wrapperDecisions = readFileSync(s.decisionsPath(), 'utf8');
+  assert.equal(await s.attention('--external', s.externalRecord('cli', { findings: [cliFinding('F1', 'medium', 'A'), cliFinding('F2', 'low', 'B')] })), 1);
+  s.failure('review-decisions-stale');
+  assert.equal(readFileSync(s.decisionsPath(), 'utf8'), wrapperDecisions);
+  // 4. 관리자가 새 템플릿을 결정 파일로 쓴다(테스트 fixture의 관리자 역할).
+  writeFileSync(s.decisionsPath(), readFileSync(JSON.parse(s.cliErr.at(-1)).templatePath, 'utf8'));
+  // 5. 미해결 Medium이 있으면 보고서는 만들지만 확인 문구는 거부한다(보관도 하지 않음).
+  const openDraft = await s.draft('--archive', archive);
+  assert.deepEqual(s.cliOut.at(-1).evidence.counts.open, { ...zero, medium: 2, low: 1 });
+  const beforeConfirm = folder(directory);
+  assert.equal(await s.attention('--confirm', s.post(openDraft), '--archive', archive), 1); s.failure('review-dispositions-unresolved');
+  assert.deepEqual(folder(directory), beforeConfirm);
+  // 6. 관리자 결정(fixture): 이전 HEAD Medium 수정됨, 외부 Medium 위험 수용(열린 후속 Issue), 외부 Low 위험 수용(후속 Issue 생략).
+  s.decide(entry => entry.finding.startsWith('codex-native-') ? { disposition: 'fixed', verification: '현재 HEAD 테스트 통과', verifiedHead: s.target.head }
+    : entry.severity === 'medium' ? { disposition: 'accepted-risk', reason: '영향 제한', verification: '원격 CI 성공', followUpIssue: 47 }
+      : { disposition: 'accepted-risk', reason: '영향 작음', verification: '원격 CI 성공' });
+  const decided = readFileSync(s.decisionsPath(), 'utf8');
+  // 7. 결정이 반영된 보고서를 만들고 보관한다.
+  const draft = await s.draft('--archive', archive);
+  const draftOut = s.cliOut.at(-1);
+  assert.equal(draftOut.evidence.confirmable.ok, true, JSON.stringify(draftOut.evidence.confirmable));
+  // 8. 관리자 보고서 게시(fixture 댓글, 실제 GitHub 아님) 9·10. --confirm과 --archive를 같은 폴더로 함께 실행한다.
+  const url = s.post(draft);
+  const beforeFinal = folder(directory);
+  assert.equal(await s.attention('--confirm', url, '--archive', archive), 0, s.cliErr.at(-1));
+  const confirmOut = s.cliOut.at(-1);
+  assert.equal(confirmOut.archive.directory, directory);
+  assert.equal(confirmOut.confirmation.findings.medium, 0);
+  assert.deepEqual(confirmOut.confirmation.found, { ...zero, medium: 2, low: 1 });
+  assert.deepEqual(confirmOut.confirmation.accepted, { ...zero, medium: 1, low: 1 });
+  assert.deepEqual(confirmOut.confirmation.fixed, { ...zero, medium: 1 });
+  const manifest = path => JSON.parse(readFileSync(path, 'utf8'));
+  assert.notEqual(confirmOut.archive.snapshot, draftOut.archive.snapshot);
+  assert.ok(manifest(draftOut.archive.snapshot).files.some(item => item.name === basename(draftOut.draftPath)));
+  assert.ok(manifest(confirmOut.archive.snapshot).files.some(item => item.name === basename(confirmOut.confirmationPath)));
+  for (const out of [draftOut, confirmOut]) {
+    assert.equal(manifest(out.archive.snapshot).evidenceListHash, out.evidence.evidenceListHash);
+    assert.equal(manifest(out.archive.snapshot).decisionsHash, out.evidence.decisionsHash);
+  }
+  // 11. 같은 작업을 반복해도 모두 재사용하고 폴더는 그대로다.
+  const finalFolder = folder(directory);
+  await s.draft('--archive', archive);
+  assert.ok(s.cliOut.at(-1).archive.files.every(item => item.state === 'reused'));
+  assert.equal(await s.attention('--confirm', url, '--archive', archive), 0, s.cliErr.at(-1));
+  assert.ok(s.cliOut.at(-1).archive.files.every(item => item.state === 'reused'));
+  assert.deepEqual(folder(directory), finalFolder);
+  // 12. 이전 단계의 사본·snapshot·체크섬과 원본 기록은 그대로이고, 도구는 결정 파일을 고치지 않았으며 GitHub에 쓰지 않았다.
+  for (const kept of [stage2, beforeConfirm, beforeFinal]) assertKept(directory, kept);
+  assert.equal(snapshotNames(directory).length, 4);
+  assertArchiveConsistent(directory);
+  for (const [name, content] of Object.entries(originals)) assert.equal(readFileSync(join(s.directory, name), 'utf8'), content, name);
+  assert.equal(readFileSync(s.decisionsPath(), 'utf8'), decided);
+  assert.deepEqual(writes(s.ghCalls), []); assert.equal(s.f.dispatches.length, 0);
+});
+
+test('근거 목록 hash가 같고 보고서 표시만 다르면 초안 사본과 snapshot을 더하고, 다른 HEAD는 다른 폴더에 보관', async t => {
+  const { repoRoot: root, sep } = nativePaths;
+  const s = await setup(t, { paths: nativePaths });
+  await s.publish();
+  const archive = mkdtempSync(join(tmpdir(), 'review-dispositions-archive-'));
+  t.after(() => rmSync(archive, { recursive: true, force: true }));
+  s.priorNative({ head: h1, report: `Findings:\n- [P3] Typo — ${root}${sep}src${sep}a.ts:1` });
+  const first = await s.draft('--archive', archive);
+  const out = s.cliOut.at(-1);
+  const kept = folder(out.archive.directory);
+  // 저장소 루트를 확인하지 못한 실행: 근거 목록 hash는 같고 초안의 위치 표시만 다르다(홈은 계속 `~`).
+  s.usePaths({ ...nativePaths, top: null });
+  const second = await s.draft('--archive', archive);
+  assert.equal(s.cliOut.at(-1).evidence.evidenceListHash, out.evidence.evidenceListHash);
+  assert.notEqual(second, first);
+  assertKept(out.archive.directory, kept);
+  assert.equal(snapshotNames(out.archive.directory).length, 2);
+  assertArchiveConsistent(out.archive.directory);
+  // 다른 HEAD의 보관은 다른 폴더다(같은 PR).
+  const { archiveMaterials } = await import('./review-dispositions.mjs');
+  const evidence = { reviews: [], paths: { gitDir: s.directory, registry: join(s.directory, 'no-registry.json') }, listHash: 'f'.repeat(64), list: { format: 'test' } };
+  const other = archiveMaterials({ archiveDir: archive, target: { ...s.target, head: h2 }, evidence, decisions: { path: null, hash: null }, files: nodeFiles });
+  assert.notEqual(other.directory, out.archive.directory);
+  assertKept(out.archive.directory, kept);
+});
+
+test('보관 중 프로세스가 중단돼 정리하지 못한 뒤 다시 실행해도 기존 사본·체크섬과 맞게 이어서 보관', async t => {
+  const s = await setup(t);
+  await s.publish();
+  const archive = mkdtempSync(join(tmpdir(), 'review-dispositions-archive-'));
+  t.after(() => rmSync(archive, { recursive: true, force: true }));
+  await s.draft('--external', s.externalRecord('cli', { findings: [cliFinding('F1', 'low', 'A')] }), '--archive', archive);
+  const { directory } = s.cliOut.at(-1).archive;
+  const kept = folder(directory);
+  s.decide(() => ({ disposition: 'false-positive', reason: '관리자 확인' }));
+  // 체크섬 파일을 쓰기 직전에 중단: 정리 코드(lock·이번 실행 사본 삭제)가 돌지 않은 상태를 만든다. 쓰다 만 임시 파일도 하나 남긴다.
+  const crashed = { ...nodeFiles, exists: path => path === windowsPaths.top || nodeFiles.exists(path),
+    remove: path => { if (!path.startsWith(directory)) nodeFiles.remove(path); },
+    replace: path => { if (path === join(directory, 'SHA256SUMS.txt')) throw new Error('killed'); throw new Error('unexpected replace'); } };
+  const err = [];
+  assert.equal(await runAttentionCli({ argv: ['owner/repo', '1', '--archive', archive], gh: s.gh, git: s.git, homeDir: windowsPaths.home, files: crashed,
+    out: () => {}, err: text => err.push(text) }), 1);
+  writeFileSync(join(directory, 'decisions-000000000000.json.0000.tmp'), '{"partial');
+  assert.equal(readFileSync(join(directory, 'SHA256SUMS.txt'), 'utf8'), kept['SHA256SUMS.txt']);
+  // 남은 lock 때문에 다음 실행은 멈춘다. 관리자가 실행 중인 작업이 없음을 확인하고 lock을 지운 뒤 다시 실행한다.
+  assert.equal(await s.attention('--archive', archive), 1); s.failure('review-evidence-archive-busy');
+  rmSync(join(directory, 'SHA256SUMS.txt.lock'));
+  await s.draft('--archive', archive);
+  assertKept(directory, kept);
+  const sums = readFileSync(join(directory, 'SHA256SUMS.txt'), 'utf8');
+  assert.ok(!sums.includes('.tmp') && !sums.includes('.lock'));
+  for (const [hash, name] of sums.trim().split('\n').map(line => line.split('  '))) assert.equal(sha256(readFileSync(join(directory, name), 'utf8')), hash, name);
+  assert.equal(snapshotNames(directory).length, 2);
 });

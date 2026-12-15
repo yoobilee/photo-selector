@@ -593,7 +593,9 @@ export async function prepareDispositions({ gitDir, target, implementedBy, curre
 // 관리자 자료를 보관 폴더에 복사하고 체크섬 파일을 만든다. 원본은 읽기만 하고, 보관 폴더의 기존 파일은 덮어쓰지 않는다.
 // - 내용이 바뀔 수 있는 자료(등록부·결정 파일·근거 목록·초안·확인 문구)는 내용 hash가 든 이름의 버전별 사본으로 더한다. 같은 내용은 재사용한다.
 //   native ledger·job 로그·외부 리뷰 사본은 완료 뒤 바뀌지 않는 기록이라 원래 이름을 쓰며, 같은 이름에 다른 내용이면 중단한다.
-// - 보관 묶음마다 snapshot-<근거 목록 hash>-<결정 파일 hash>.json에 그 묶음의 파일 이름과 SHA-256을 남긴다.
+// - 보관 묶음마다 snapshot 파일에 그 묶음의 근거 목록·결정 파일 hash와 파일별 이름·SHA-256(이름순)을 남긴다. 이름은
+//   snapshot-<근거 hash 12>-<결정 hash 12|none>-<snapshot 내용 SHA-256 16>.json이다. 같은 근거·결정이라도 보관 자료(초안·확인 문구·job 로그 등)가
+//   다르면 다른 snapshot이 되고(PR #48 리뷰 지적: 초안과 확인 문구 단계 충돌), 같은 묶음은 순서와 관계없이 같은 이름으로 재사용한다.
 // - 한 폴더에는 한 번에 한 실행만 쓴다(lock). 기존 체크섬과 다른 사본이 있으면 아무것도 쓰지 않고 중단한다.
 // - 새 파일은 임시 파일에 다 쓴 뒤 이름을 바꿔 만든다. 중간에 실패하면 이번 실행이 만든 파일만 되돌리고(기존 사본은 건드리지 않음) 체크섬 파일은 다시 쓰지 않는다.
 const archiveSnapshotFormat = 'photo-selector-review-archive-snapshot:v1';
@@ -641,7 +643,11 @@ export function archiveMaterials({ archiveDir, target, evidence, decisions, extr
     const registry = files.read(evidence.paths.registry);
     sources.push({ name: `evidence-registry-${short12(sha256(registry))}.json`, content: registry });
   }
-  if (decisions.path) sources.push({ name: `decisions-${short12(decisions.hash)}.json`, content: files.read(decisions.path) });
+  // 결정 hash는 줄바꿈을 정규화한 값이라, 사본 이름은 보관하는 원래 내용의 hash로 짓는다(줄바꿈만 다른 결정 파일이 같은 이름으로 충돌하지 않게).
+  if (decisions.path) {
+    const content = files.read(decisions.path);
+    sources.push({ name: `decisions-${short12(sha256(content))}.json`, content });
+  }
   sources.push({ name: `evidence-list-${short12(evidence.listHash)}.json`, content: `${JSON.stringify(evidence.list, null, 2)}\n` });
   for (const item of extra) add(item.path, item.name);
   const lock = join(directory, `${sumsName}.lock`);
@@ -659,10 +665,11 @@ export function archiveMaterials({ archiveDir, target, evidence, decisions, extr
       format: archiveSnapshotFormat,
       target: { repository: target.repository, number: target.number, base: target.base, head: target.head },
       evidenceListHash: evidence.listHash, decisionsHash: decisions.hash ?? null,
-      files: sources.map(item => ({ name: item.name, sha256: sha256(item.content) })).sort((a, b) => a.name.localeCompare(b.name)),
+      files: sources.map(item => ({ name: item.name, sha256: sha256(item.content) })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
     };
-    const snapshotName = `snapshot-${short12(evidence.listHash)}-${decisions.hash ? short12(decisions.hash) : 'none'}.json`;
-    results.push(write(snapshotName, `${JSON.stringify(snapshot, null, 2)}\n`));
+    const snapshotContent = `${JSON.stringify(snapshot, null, 2)}\n`;
+    const snapshotName = `snapshot-${short12(evidence.listHash)}-${decisions.hash ? short12(decisions.hash) : 'none'}-${sha256(snapshotContent).slice(0, 16)}.json`;
+    results.push(write(snapshotName, snapshotContent));
     const sums = files.list(directory).filter(name => name !== sumsName && !name.endsWith('.lock') && !name.endsWith('.tmp')).sort()
       .map(name => `${sha256(files.read(join(directory, name)))}  ${name}`).join('\n');
     files.replace(join(directory, sumsName), `${sums}\n`);

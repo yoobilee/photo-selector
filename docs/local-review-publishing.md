@@ -469,8 +469,8 @@ PR #46은 native 리뷰 3회(HEAD `87142b0`·`de8622d`·`ab66909`)와 사용자�
    - **기존 게이트(`decide`)는 `findings`만 검증하고 추가 필드는 검증하지 않는다.** 이 단계는 로컬 도구의 안전장치이며 서버 강제가 아니다(서버 검증은 PR-B 관찰, PR-C 강제).
 6. **봇 경로 보호**: 이 PR에 등록한 외부 리뷰가 있으면 wrapper의 게시 완료 출력과 `review:prepare -- … --confirmation`은 봇 보고서 기준 `/review-gate` 문구를 출력하지 않는다(`review-evidence-dispositions-required`). 봇 문구는 현재 HEAD native 결과만 반영하기 때문이다. 게시·영수증 기록은 그대로 두며 관리자는 수동 리뷰 보고 절차를 쓴다. 자동 게시 판정(`decidePublication`)과 차단 사유는 바꾸지 않았다.
 7. **보관**: `--archive <기존 폴더>`를 주면 `pr<번호>-<head 12자리>/`에 native ledger·job 로그 사본·복구 기록·외부 리뷰 사본·등록부·결정 파일·근거 목록·초안(또는 확인 문구) 사본을 복사하고 `SHA256SUMS.txt`를 만든다. 원본은 읽기만 하고 보관 폴더의 기존 사본은 덮어쓰지 않는다.
-   - 내용이 바뀔 수 있는 자료는 내용 hash가 든 이름의 버전별 사본으로 더한다: `evidence-registry-<hash>.json`, `decisions-<hash>.json`, `evidence-list-<근거 hash>.json`, 초안·확인 문구(원래 이름에 hash 포함). 외부 리뷰를 더 등록하거나 결정을 바꾼 뒤에도 같은 폴더에 다시 보관할 수 있고, 같은 근거의 반복 보관은 모두 재사용한다. native ledger·job 로그·외부 리뷰 사본은 완료 뒤 바뀌지 않는 기록이라 원래 이름이며, 같은 이름에 다른 내용이면 중단한다.
-   - 보관할 때마다 `snapshot-<근거 hash 12자리>-<결정 hash 12자리|none>.json`에 그 묶음의 근거 목록·결정 파일 hash와 파일별 SHA-256을 남긴다.
+   - 내용이 바뀔 수 있는 자료는 내용 hash가 든 이름의 버전별 사본으로 더한다: `evidence-registry-<hash>.json`, `decisions-<보관한 원래 내용 hash>.json`(결정 hash는 줄바꿈을 정규화하므로 줄바꿈만 다른 파일도 따로 보관), `evidence-list-<근거 hash>.json`, 초안·확인 문구(원래 이름에 hash 포함). 외부 리뷰를 더 등록하거나 결정을 바꾼 뒤에도 같은 폴더에 다시 보관할 수 있고, 같은 근거의 반복 보관은 모두 재사용한다. native ledger·job 로그·외부 리뷰 사본은 완료 뒤 바뀌지 않는 기록이라 원래 이름이며, 같은 이름에 다른 내용이면 중단한다.
+   - 보관할 때마다 snapshot 파일에 그 묶음의 근거 목록·결정 파일 hash와 파일별 이름·SHA-256(이름순)을 남긴다. 이름은 `snapshot-<근거 hash 12자리>-<결정 hash 12자리|none>-<snapshot 내용 SHA-256 16자리>.json`이다. 같은 근거·결정이라도 묶음의 자료가 다르면(초안 단계와 `--confirm` 단계, 같은 단계에서 job 로그 추가·초안 변경) 다른 snapshot이 되고, 같은 묶음은 순서와 관계없이 같은 이름으로 재사용한다(PR #48 head `bd7d3b4` 리뷰 지적). 이전 형식 이름(`snapshot-<근거>-<결정>.json`)과 고정 이름 등록부 사본이 있는 폴더에도 그대로 이어서 보관한다.
    - 한 폴더에는 한 번에 한 실행만 쓴다(`SHA256SUMS.txt.lock`, 사용 중이면 `review-evidence-archive-busy`). 쓰기 전에 기존 `SHA256SUMS.txt`의 모든 사본을 대조해 다르면 아무것도 쓰지 않는다(`review-evidence-archive-integrity`). 새 사본은 임시 파일에 다 쓴 뒤 이름을 바꿔 만들고, 중간에 실패하면 이번 실행이 만든 사본만 지우고 체크섬 파일은 다시 쓰지 않는다.
 
 ### 관리자 흐름
