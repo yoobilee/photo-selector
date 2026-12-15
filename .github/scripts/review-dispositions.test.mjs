@@ -17,6 +17,12 @@ import { evaluateDecisions, sensitiveKinds, registryFileName, assertNoRegistered
 
 const home = 'C:\\Users\\tester';
 const repoRoot = `${home}\\work\\repo`;
+// 경로 비식별화 fixture. 저장소 루트는 그 OS의 git이 돌려주는 형식(Windows git은 `C:/...`)일 때만 절대 경로로 인식되므로
+// 실행 OS 형식(native)과 다른 OS 형식(foreign)을 함께 둔다. 기본 setup은 기존과 같이 Windows 형식 home·저장소 루트를 쓴다.
+const windowsPaths = { home, repoRoot, top: 'C:/Users/tester/work/repo', sep: '\\' };
+const posixPaths = { home: '/home/tester', repoRoot: '/home/tester/work/repo', top: '/home/tester/work/repo', sep: '/' };
+const nativePaths = process.platform === 'win32' ? windowsPaths : posixPaths;
+const foreignPaths = process.platform === 'win32' ? posixPaths : windowsPaths;
 const admin = { id: 1, login: 'owner', type: 'User' };
 const zero = { critical: 0, high: 0, medium: 0, low: 0 };
 const writes = calls => calls.filter(args => args[0] !== 'api' || args.includes('-X') || args.includes('--method')
@@ -26,7 +32,7 @@ const writes = calls => calls.filter(args => args[0] !== 'api' || args.includes(
 const h1 = '1'.repeat(40);
 const h2 = '2'.repeat(40);
 
-async function setup(t, { report = pr40FinalReport, log = pr40FinalJobLog(report) } = {}) {
+async function setup(t, { report = pr40FinalReport, log = pr40FinalJobLog(report), paths = windowsPaths } = {}) {
   const f = localFixture();
   const { target } = await f.result();
   const directory = mkdtempSync(join(tmpdir(), 'review-dispositions-test-'));
@@ -56,14 +62,14 @@ async function setup(t, { report = pr40FinalReport, log = pr40FinalJobLog(report
   const git = args => {
     if (args[1] === '--git-path') return join(directory, args[2]);
     if (args[0] === 'cat-file') { if (!commits.has(args.at(-1))) throw new Error('missing'); return 'commit\n'; }
-    if (args[1] === '--show-toplevel') return repoRoot;
+    if (args[1] === '--show-toplevel') return paths.top;
     return args.at(-1) === 'HEAD' ? target.head : target.base;
   };
   const outputs = []; const cliOut = []; const cliErr = [];
   const publish = () => runPluginPublication({ options: { repository: 'owner/repo', number: 1, session: 'session-1' }, gh, git, plugin,
-    now: () => '2026-11-09T00:00:00Z', maxPolls: 1, sleep: async () => {}, out: text => outputs.push(JSON.parse(text)), homeDir: home });
-  const attention = (...extra) => runAttentionCli({ argv: ['owner/repo', '1', ...extra], gh, git, homeDir: home,
-    files: { ...nodeFiles, exists: path => path === repoRoot || nodeFiles.exists(path) },
+    now: () => '2026-11-09T00:00:00Z', maxPolls: 1, sleep: async () => {}, out: text => outputs.push(JSON.parse(text)), homeDir: paths.home });
+  const attention = (...extra) => runAttentionCli({ argv: ['owner/repo', '1', ...extra], gh, git, homeDir: paths.home,
+    files: { ...nodeFiles, exists: path => path === paths.top || nodeFiles.exists(path) },
     out: text => cliOut.push(JSON.parse(text)), err: text => cliErr.push(text) });
   let nextId = 400;
   const post = (body, user = admin) => {
@@ -460,14 +466,42 @@ test('비밀값·개인정보를 받거나 게시 자료에 남기지 않음', a
       assert.deepEqual(s.snapshot(), before);
     });
   }
-  await t.test('native location paths are relative in the dispositions table', async t => {
-    const s = await setup(t);
-    await s.publish();
-    s.priorNative({ head: h1, report: `Findings:\n- [P3] Typo — ${repoRoot}\\src\\a.ts:1-2\n- [P3] Other — ${home}\\elsewhere\\b.ts:3` });
+  // 9·10절(부록 제외)에 옮기는 native 지적 위치: 저장소 루트 → 상대 경로, 사용자 홈 → `~`. 원문 구분자는 유지한다.
+  const tableSection = async (s, paths) => {
+    const { repoRoot: root, home: user, sep } = paths;
+    const slash = value => value.replaceAll('\\', '/');
+    s.priorNative({ head: h1, report: ['Findings:',
+      `- [P3] Typo — ${root}${sep}src${sep}a.ts:1-2`,
+      `- [P3] Other — ${user}${sep}elsewhere${sep}b.ts:3`,
+      `- [P3] Slash — ${slash(root)}/src/c.ts:4`].join('\n') });
     const draft = await s.draft();
     const section = draft.slice(draft.indexOf('## 9.'), draft.indexOf('## 부록.'));
-    assert.match(section, /Typo — src\\a\.ts:1-2/); assert.match(section, /Other — ~\\elsewhere\\b\.ts:3/);
-    assert.ok(!section.includes(home));
+    assert.ok(section.length > 0 && !section.includes(user) && !section.includes(slash(user)));
+    return section;
+  };
+  const escaped = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  await t.test('native location paths are relative in the dispositions table', async t => {
+    // 실행 OS의 git이 돌려주는 저장소 루트: 원문 구분자(Windows는 역슬래시)와 `/` 표기 모두 저장소 상대 경로가 된다.
+    const s = await setup(t, { paths: nativePaths });
+    await s.publish();
+    const section = await tableSection(s, nativePaths);
+    const { sep } = nativePaths;
+    assert.match(section, new RegExp(`Typo — ${escaped(`src${sep}a.ts:1-2`)} `));
+    assert.match(section, new RegExp(`Other — ${escaped(`~${sep}elsewhere${sep}b.ts:3`)} `));
+    assert.match(section, /Slash — src\/c\.ts:4 /);
+    assert.ok(!section.includes(nativePaths.repoRoot) && !section.includes(nativePaths.top));
+  });
+  await t.test('other-OS repository root is not trusted as absolute, but the home path is still hidden', async t => {
+    // 다른 OS 형식 저장소 루트(Linux의 `C:` 경로는 절대 경로가 아니고, Windows의 `/home/...`은 현재 드라이브 경로로 해석된다)는
+    // 원문 위치와 같은 경로로 확인할 수 없으므로 저장소 상대 경로로 바꾸지 않는다.
+    // 그래도 사용자 홈은 문자열 대조로 `~`가 되어 게시 자료에 남지 않는다(Linux CI 첫 실패에서 확인한 동작).
+    const s = await setup(t, { paths: foreignPaths });
+    await s.publish();
+    const section = await tableSection(s, foreignPaths);
+    const { sep } = foreignPaths;
+    assert.match(section, new RegExp(`Typo — ${escaped(['~', 'work', 'repo', 'src', 'a.ts:1-2'].join(sep))} `));
+    assert.match(section, new RegExp(`Other — ${escaped(`~${sep}elsewhere${sep}b.ts:3`)} `));
+    assert.match(section, /Slash — ~\/work\/repo\/src\/c\.ts:4 /);
   });
   assert.deepEqual(sensitiveKinds('plain text'), []);
   assert.deepEqual(sensitiveKinds('/home/someone/x'), ['user-path']);
