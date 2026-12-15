@@ -452,11 +452,13 @@ PR #46은 native 리뷰 3회(HEAD `87142b0`·`de8622d`·`ab66909`)와 사용자�
    | `open` | 기본값. 다음 리뷰가 언급하지 않은 것은 해결이 아니다 |
    | `fixed` | 이전 HEAD에서 나온 지적만. `verifiedHead`가 현재 HEAD이고 `verification`이 있어야 함 |
    | `false-positive` | `reason` 필수 |
-   | `accepted-risk` | Critical·High 불가. `reason`·`verification` 필수. Medium은 이 저장소의 **열린 Issue**(PR 제외) `followUpIssue` 필수(읽기 전용 조회) |
+   | `accepted-risk` | Critical·High 불가. `reason`·`verification` 필수. Medium은 이 저장소의 **열린 Issue**(PR 제외) `followUpIssue` 필수(읽기 전용 조회). Low는 `followUpIssue`를 생략(`null`)할 수 있고, 지정하면 같은 형식·열린 Issue 조건으로 확인한다. 심각도는 중복 통합 뒤 기준이다(Low에 Medium을 통합하면 Medium 조건) |
    | `duplicate` | `duplicateOf`(대표 지적)와 연결 근거 `reason` 필수. 연쇄 통합 불가. 통합 지적의 심각도는 묶인 지적 중 가장 높은 것이고, 대표 지적의 처분을 따른다 |
 
    - 모든 지적에 항목이 있어야 하고(빠지면 `missing-decision`), 심각도를 바꿀 수 없다(`severity-mismatch`). 위반이 하나라도 있으면 처분을 부분 적용하지 않고 위반 목록을 출력한다(`review-decisions-invalid`).
    - 결정 파일의 대상·근거 목록 hash가 현재와 다르면(새 근거 등록·HEAD 변경) 기존 파일을 그대로 두고 옆에 새 템플릿(`*.template-<hash>.json`)을 만든 뒤 중단한다(`review-decisions-stale`).
+   - 근거 목록 hash(`photo-selector-review-evidence-list:v2`)는 근거의 식별·무결성 정보(대상, 리뷰별 base/head·fingerprint·원문 SHA-256·등록 사본 SHA-256, 지적 ID·심각도 등)로 계산한다. 보고서 표시용 native 지적 제목·위치(홈·저장소 경로를 가린 글)는 넣지 않는다. 그래서 wrapper 자동 초안과 `review:attention`, 저장소 위치 이동, 저장소 루트 확인 실패에서도 같은 근거면 hash가 같다. 원문·외부 기록이 바뀌면 hash가 바뀌어 결정 파일은 무효다(PR #48 독립 리뷰 지적).
+   - v1 hash로 만든 결정 파일(예: PR #48 head `f334b98` 리뷰 때 wrapper가 만든 템플릿)은 근거가 바뀐 경우와 같게 `review-decisions-stale`로 멈춘다. 기존 파일은 그대로 두고, 옆에 만든 새 템플릿을 결정 파일로 써서 처분을 다시 작성한다.
    - 결정 파일이 있다는 사실은 관리자가 직접 작성했다는 인증이 아니다. 관리자는 처분이 옮겨진 보고서를 본인 계정으로 게시해 판단을 확인한다. Agent는 결정 파일을 작성하거나 처분을 수용하지 않는다.
 4. **보고서**: 초안에 9절(리뷰 근거 목록: 리뷰별 종류·리뷰어·독립성·base/head·현재 대상 여부·범위·fingerprint·원문 SHA-256·지적 수·native unknown·검사 실패/미실행)과 10절(발견·고유·미해결·수정됨·오탐·위험 수용 집계, 지적별 처분·근거·후속 Issue)을 더한다. 8절(관리자 자유 작성)은 그대로다. 9절에는 근거 목록 hash와 결정 파일 hash를 담은 marker `<!-- photo-selector-review-dispositions:v1 <근거 hash> <결정 hash|none> -->`가 있다. 기록·결정 파일에서 온 글은 표 칸 문자와 `<`를 바꿔 내용을 숨기지 못하게 하고, native 지적 위치의 저장소 경로는 상대 경로로, 사용자 홈은 `~`로 바꾼다.
 5. **확인 문구 연결**: `--confirm`은 기존 검사를 모두 유지하고 다음을 더한다.
@@ -467,6 +469,9 @@ PR #46은 native 리뷰 3회(HEAD `87142b0`·`de8622d`·`ab66909`)와 사용자�
    - **기존 게이트(`decide`)는 `findings`만 검증하고 추가 필드는 검증하지 않는다.** 이 단계는 로컬 도구의 안전장치이며 서버 강제가 아니다(서버 검증은 PR-B 관찰, PR-C 강제).
 6. **봇 경로 보호**: 이 PR에 등록한 외부 리뷰가 있으면 wrapper의 게시 완료 출력과 `review:prepare -- … --confirmation`은 봇 보고서 기준 `/review-gate` 문구를 출력하지 않는다(`review-evidence-dispositions-required`). 봇 문구는 현재 HEAD native 결과만 반영하기 때문이다. 게시·영수증 기록은 그대로 두며 관리자는 수동 리뷰 보고 절차를 쓴다. 자동 게시 판정(`decidePublication`)과 차단 사유는 바꾸지 않았다.
 7. **보관**: `--archive <기존 폴더>`를 주면 `pr<번호>-<head 12자리>/`에 native ledger·job 로그 사본·복구 기록·외부 리뷰 사본·등록부·결정 파일·근거 목록·초안(또는 확인 문구) 사본을 복사하고 `SHA256SUMS.txt`를 만든다. 원본은 읽기만 하고 보관 폴더의 기존 사본은 덮어쓰지 않는다.
+   - 내용이 바뀔 수 있는 자료는 내용 hash가 든 이름의 버전별 사본으로 더한다: `evidence-registry-<hash>.json`, `decisions-<hash>.json`, `evidence-list-<근거 hash>.json`, 초안·확인 문구(원래 이름에 hash 포함). 외부 리뷰를 더 등록하거나 결정을 바꾼 뒤에도 같은 폴더에 다시 보관할 수 있고, 같은 근거의 반복 보관은 모두 재사용한다. native ledger·job 로그·외부 리뷰 사본은 완료 뒤 바뀌지 않는 기록이라 원래 이름이며, 같은 이름에 다른 내용이면 중단한다.
+   - 보관할 때마다 `snapshot-<근거 hash 12자리>-<결정 hash 12자리|none>.json`에 그 묶음의 근거 목록·결정 파일 hash와 파일별 SHA-256을 남긴다.
+   - 한 폴더에는 한 번에 한 실행만 쓴다(`SHA256SUMS.txt.lock`, 사용 중이면 `review-evidence-archive-busy`). 쓰기 전에 기존 `SHA256SUMS.txt`의 모든 사본을 대조해 다르면 아무것도 쓰지 않는다(`review-evidence-archive-integrity`). 새 사본은 임시 파일에 다 쓴 뒤 이름을 바꿔 만들고, 중간에 실패하면 이번 실행이 만든 사본만 지우고 체크섬 파일은 다시 쓰지 않는다.
 
 ### 관리자 흐름
 

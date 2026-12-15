@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { canonical, same } from './review-evidence-source.mjs';
 import { normalizeNewlines, sha256 } from './review-gate-core.mjs';
@@ -13,7 +14,8 @@ import { attentionPaths, ledgerKey, loadStoredLedger, writeNewOrSame } from './r
 export const externalFormat = 'photo-selector-external-review:v1';
 export const externalCopyFormat = 'photo-selector-external-review-copy:v1';
 export const registryFormat = 'photo-selector-review-evidence-registry:v1';
-export const evidenceFormat = 'photo-selector-review-evidence-list:v1';
+// v2: 근거 목록 hash에서 보고서 표시용 글(경로를 가린 native 지적 제목·위치)을 뺐다(PR #48 리뷰). v1 hash의 결정 파일은 근거 변경과 같게 무효다.
+export const evidenceFormat = 'photo-selector-review-evidence-list:v2';
 export const decisionsFormat = 'photo-selector-review-decisions:v1';
 export const dispositionsMarker = 'photo-selector-review-dispositions:v1';
 
@@ -61,6 +63,15 @@ const redactor = (homeDir, repoRoot = null) => {
   const rules = [...(repoRoot ? forms(repoRoot).flatMap(v => [[`${v}/`, ''], [`${v}\\`, ''], [v, '.']]) : []), ...(homeDir ? forms(homeDir).map(v => [v, '~']) : [])];
   return value => rules.reduce((result, [from, to]) => result.split(from).join(to), value);
 };
+
+// 보고서에 옮기는 경로에서 저장소 위치를 지우기 위한 저장소 루트. wrapper 초안과 review:attention이 같은 함수를 쓴다.
+// 이 OS에서 절대 경로이고 실제로 있는 경우만 쓰고, 확인할 수 없으면 쓰지 않는다(홈 경로 가림은 그대로). 표시만 바뀌고 근거 hash에는 영향이 없다.
+export function resolveRepoRoot(git, files) {
+  try {
+    const top = String(git(['rev-parse', '--show-toplevel'])).trim();
+    return isAbsolute(top) && files.exists(top) ? resolve(top) : null;
+  } catch { return null; }
+}
 
 // ---- 경로 ----------------------------------------------------------------------------------------------------------
 
@@ -329,10 +340,13 @@ export function collectEvidence({ gitDir, target, implementedBy, currentLedger, 
     reviews.push(review);
   }
   reviews.sort((a, b) => a.completedAt.localeCompare(b.completedAt) || a.id.localeCompare(b.id));
+  // 근거 목록(hash 입력)에는 근거의 식별·무결성 정보만 넣는다. native 지적의 제목·위치는 홈·저장소 루트 확인 결과에 따라 표시가 달라지는
+  // 보고서용 글이라 넣지 않는다. 지적 내용은 native는 원문 SHA-256(rawSha256), 외부 리뷰는 등록 사본 SHA-256(recordSha256)이 고정하므로
+  // 원문·기록이 바뀌면 hash도 바뀐다. 같은 근거를 다른 위치·환경에서 읽어도 결정 파일이 무효가 되지 않는다.
   const list = {
     format: evidenceFormat,
     target: { repository: target.repository, number: target.number, base: target.base, head: target.head, fingerprint: target.fingerprint, policySha: target.policySha },
-    implementedBy, reviews,
+    implementedBy, reviews: reviews.map(review => ({ ...review, findings: review.findings.map(({ id, localId, severity }) => ({ id, localId, severity })) })),
     incomplete: scan.running.map(item => ({ ledgerKey: item.key, head: item.head, base: item.base })).sort((a, b) => a.ledgerKey.localeCompare(b.ledgerKey)),
   };
   const listHash = sha256(canonical(list));
@@ -465,8 +479,11 @@ export async function loadDecisions({ evidence, target, files, checkIssue, homeD
   }
   const evaluation = evaluateDecisions(decisions, evidence, target, { homeDir });
   if (evaluation.violations.length) stop('review-decisions-invalid', '결정 파일 처분 규칙 위반', { path, violations: evaluation.violations });
-  const followUps = [...new Set(evaluation.groups.filter(group => group.disposition === 'accepted-risk').map(group => group.entry.followUpIssue))];
+  // 후속 Issue는 지정한 경우에만 조회한다. 통합 뒤 심각도가 Medium인 수용은 evaluateDecisions가 지정을 요구하고(Low와 통합해도 같음), Low는 생략할 수 있다.
+  // 형식 검사를 통과한 양의 정수만 조회한다. 조회 실패·닫힌 Issue·PR은 기존처럼 중단한다.
+  const followUps = [...new Set(evaluation.groups.filter(group => group.disposition === 'accepted-risk' && group.entry.followUpIssue !== null).map(group => group.entry.followUpIssue))];
   for (const issue of followUps) {
+    if (!Number.isSafeInteger(issue) || issue < 1) stop('review-decisions-invalid', '후속 Issue 번호 형식 오류', { path, violations: [{ finding: null, rule: 'follow-up-format' }] });
     let open = false;
     try { open = await checkIssue(issue); } catch { open = false; }
     if (open !== true) stop('review-decisions-invalid', '위험 수용의 후속 Issue를 확인하지 못함', { path, violations: [{ finding: null, rule: `follow-up-issue-not-open:#${issue}` }] });
@@ -573,7 +590,41 @@ export async function prepareDispositions({ gitDir, target, implementedBy, curre
 
 // ---- 보관 --------------------------------------------------------------------------------------------------------------
 
-// 관리자 자료를 보관 폴더에 복사하고 체크섬 파일을 만든다. 원본은 읽기만 하고, 보관 폴더의 기존 파일은 덮어쓰지 않는다(체크섬 파일만 다시 쓴다).
+// 관리자 자료를 보관 폴더에 복사하고 체크섬 파일을 만든다. 원본은 읽기만 하고, 보관 폴더의 기존 파일은 덮어쓰지 않는다.
+// - 내용이 바뀔 수 있는 자료(등록부·결정 파일·근거 목록·초안·확인 문구)는 내용 hash가 든 이름의 버전별 사본으로 더한다. 같은 내용은 재사용한다.
+//   native ledger·job 로그·외부 리뷰 사본은 완료 뒤 바뀌지 않는 기록이라 원래 이름을 쓰며, 같은 이름에 다른 내용이면 중단한다.
+// - 보관 묶음마다 snapshot-<근거 목록 hash>-<결정 파일 hash>.json에 그 묶음의 파일 이름과 SHA-256을 남긴다.
+// - 한 폴더에는 한 번에 한 실행만 쓴다(lock). 기존 체크섬과 다른 사본이 있으면 아무것도 쓰지 않고 중단한다.
+// - 새 파일은 임시 파일에 다 쓴 뒤 이름을 바꿔 만든다. 중간에 실패하면 이번 실행이 만든 파일만 되돌리고(기존 사본은 건드리지 않음) 체크섬 파일은 다시 쓰지 않는다.
+const archiveSnapshotFormat = 'photo-selector-review-archive-snapshot:v1';
+const sumsName = 'SHA256SUMS.txt';
+const short12 = hash => hash.slice(0, 12);
+
+function readArchiveSums(files, directory) {
+  const path = join(directory, sumsName);
+  if (!files.exists(path)) return [];
+  const entries = normalizeNewlines(files.read(path)).split('\n').filter(Boolean).map(line => /^([a-f0-9]{64}) {2}([^/\\]+)$/.exec(line));
+  if (entries.some(match => !match)) stop('review-evidence-archive-integrity', '보관 폴더 체크섬 파일 형식 오류');
+  for (const [, hash, name] of entries) {
+    const file = join(directory, name);
+    if (!files.exists(file) || sha256(files.read(file)) !== hash) stop('review-evidence-archive-integrity', `보관 사본이 체크섬과 다름: ${name}`);
+  }
+  return entries.map(([, hash, name]) => ({ name, hash }));
+}
+
+function archiveWrite(files, path, content) {
+  if (files.exists(path)) {
+    if (files.read(path) !== content) stop('review-attention-file-conflict', '같은 이름의 다른 보관 사본이 있음');
+    return 'reused';
+  }
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    files.writeNew(temporary, content);
+    files.rename(temporary, path);
+  } finally { files.remove(temporary); }
+  return 'created';
+}
+
 export function archiveMaterials({ archiveDir, target, evidence, decisions, extra = [], files }) {
   if (!files.exists(archiveDir)) stop('review-evidence-archive', '보관 폴더가 없음');
   const directory = join(archiveDir, `pr${target.number}-${target.head.slice(0, 12)}`);
@@ -586,14 +637,38 @@ export function archiveMaterials({ archiveDir, target, evidence, decisions, extr
       for (const suffix of ['', '.job-log.json', '.recovered.json', '.recovered.v3.json']) add(`${base}${suffix}`);
     } else add(evidence.paths.external(review.recordSha256));
   }
-  add(evidence.paths.registry);
-  if (decisions.path) sources.push({ name: `decisions-${decisions.hash.slice(0, 12)}.json`, content: files.read(decisions.path) });
-  sources.push({ name: `evidence-list-${evidence.listHash.slice(0, 12)}.json`, content: `${JSON.stringify(evidence.list, null, 2)}\n` });
+  if (files.exists(evidence.paths.registry)) {
+    const registry = files.read(evidence.paths.registry);
+    sources.push({ name: `evidence-registry-${short12(sha256(registry))}.json`, content: registry });
+  }
+  if (decisions.path) sources.push({ name: `decisions-${short12(decisions.hash)}.json`, content: files.read(decisions.path) });
+  sources.push({ name: `evidence-list-${short12(evidence.listHash)}.json`, content: `${JSON.stringify(evidence.list, null, 2)}\n` });
   for (const item of extra) add(item.path, item.name);
-  const results = sources.map(item => ({ name: item.name, state: writeNewOrSame(files, join(directory, item.name), item.content) }));
-  const sumsName = 'SHA256SUMS.txt';
-  const sums = files.list(directory).filter(name => name !== sumsName).sort()
-    .map(name => `${sha256(files.read(join(directory, name)))}  ${name}`).join('\n');
-  files.replace(join(directory, sumsName), `${sums}\n`);
-  return { directory, files: results, checksums: join(directory, sumsName) };
+  const lock = join(directory, `${sumsName}.lock`);
+  try { files.writeNew(lock, ''); } catch { stop('review-evidence-archive-busy', '보관 폴더를 다른 실행이 쓰는 중'); }
+  const created = [];
+  const write = (name, content) => {
+    const state = archiveWrite(files, join(directory, name), content);
+    if (state === 'created') created.push(join(directory, name));
+    return { name, state };
+  };
+  try {
+    readArchiveSums(files, directory);
+    const results = sources.map(item => write(item.name, item.content));
+    const snapshot = {
+      format: archiveSnapshotFormat,
+      target: { repository: target.repository, number: target.number, base: target.base, head: target.head },
+      evidenceListHash: evidence.listHash, decisionsHash: decisions.hash ?? null,
+      files: sources.map(item => ({ name: item.name, sha256: sha256(item.content) })).sort((a, b) => a.name.localeCompare(b.name)),
+    };
+    const snapshotName = `snapshot-${short12(evidence.listHash)}-${decisions.hash ? short12(decisions.hash) : 'none'}.json`;
+    results.push(write(snapshotName, `${JSON.stringify(snapshot, null, 2)}\n`));
+    const sums = files.list(directory).filter(name => name !== sumsName && !name.endsWith('.lock') && !name.endsWith('.tmp')).sort()
+      .map(name => `${sha256(files.read(join(directory, name)))}  ${name}`).join('\n');
+    files.replace(join(directory, sumsName), `${sums}\n`);
+    return { directory, files: results, snapshot: join(directory, snapshotName), checksums: join(directory, sumsName) };
+  } catch (error) {
+    for (const path of created) files.remove(path);
+    throw error;
+  } finally { files.remove(lock); }
 }

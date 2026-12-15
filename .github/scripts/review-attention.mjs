@@ -27,6 +27,8 @@ export const nodeFiles = {
     try { renameSync(temporary, path); } catch (error) { rmSync(temporary, { force: true }); throw error; }
   },
   remove: path => rmSync(path, { force: true }),
+  // 보관 사본용(review-dispositions.mjs의 archiveWrite). 보관 폴더 lock 안에서 없는 이름으로만 옮긴다.
+  rename: (from, to) => renameSync(from, to),
   mkdir: path => mkdirSync(path, { recursive: true, mode: 0o700 }),
 };
 

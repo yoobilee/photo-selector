@@ -14,7 +14,7 @@ import { homedir } from 'node:os';
 import { ledgerKey, attentionPaths, readAttentionLedger, captureJobLog, buildAttentionDraft, writeNewOrSame, adminNextSteps, nodeFiles,
   requireBlocked, blockedState, jobLogSummary, interpretStoredResult, interpretationSummary, loadStoredLedger,
   publicationState, decidePublication } from './review-attention.mjs';
-import { assertNoRegisteredExternalReviews, prepareDispositions } from './review-dispositions.mjs';
+import { assertNoRegisteredExternalReviews, prepareDispositions, resolveRepoRoot } from './review-dispositions.mjs';
 import { issueChecker } from './review-attention-cli.mjs';
 
 // CLI에는 원시 오류/API 응답 대신 이 고정 안내만 출력한다.
@@ -100,13 +100,14 @@ function readJobLog({ plugin, result, paths, files, now }) {
 // 차단된 결과의 관리자 검토 초안. 완료 ledger는 읽기만 하고 job 로그 사본·초안은 별도 파일에 쓴다.
 // 초안을 만들지 못해도 차단 상태(종료 코드 2)는 그대로이며 실패를 숨기지 않는다.
 // 초안에는 review:attention과 같은 리뷰 근거 목록·지적 처분(review-dispositions.mjs)을 넣는다. 근거·결정 파일 문제로 만들지 못하면 실패로 둔다.
-async function prepareAdminDraft({ paths, target, description, checks, jobLog, files, homeDir, github }) {
+async function prepareAdminDraft({ paths, target, description, checks, jobLog, files, homeDir, github, git }) {
   try {
     const implementedBy = description.meta['implemented-by'];
     const ledger = readAttentionLedger({ paths, target, implementedBy, files, ignoreLock: true });
     const blockers = requireBlocked(ledger, jobLog);
+    // review:attention과 같은 저장소 루트 확인으로 같은 보고서 표시를 만든다(근거 hash는 표시와 무관).
     const dispositions = await prepareDispositions({ gitDir: dirname(paths.original), target, implementedBy, currentLedger: ledger, files, homeDir,
-      checkIssue: issueChecker(github, target) });
+      repoRoot: resolveRepoRoot(git, files), checkIssue: issueChecker(github, target) });
     const draft = buildAttentionDraft({ target, risk: description.risk, implementedBy, result: ledger.result,
       blockers, ledger, jobLog, remoteChecks: checks, homeDir, dispositions: dispositions.rendered });
     const draftPath = paths.draft(draft.sha256);
@@ -201,7 +202,7 @@ export async function runPluginPublication({ options, gh, git, plugin, out = con
     const stored = load();
     const { result, interpretation } = stored;
     const blocked = async (blockers, jobLog) => {
-      const adminDraft = await prepareAdminDraft({ paths, target, description: initial.state.evaluation.description, checks: latestChecks, jobLog, files, homeDir, github });
+      const adminDraft = await prepareAdminDraft({ paths, target, description: initial.state.evaluation.description, checks: latestChecks, jobLog, files, homeDir, github, git });
       out(JSON.stringify({ ...attentionOutput(result, blockers, jobLog, homeDir, interpretation), adminDraft }, null, 2));
       return 2;
     };

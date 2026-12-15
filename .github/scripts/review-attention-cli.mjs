@@ -1,13 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createEvidenceGitHub } from './review-evidence-cli.mjs';
 import { collectReviewPacket } from './review-evidence.mjs';
 import { attentionPaths, ledgerFileName, readAttentionLedger, loadJobLog, requireBlocked, buildAttentionDraft, writeNewOrSame, adminNextSteps,
   prepareAttentionConfirmation, nodeFiles, jobLogSummary, interpretationSummary } from './review-attention.mjs';
 import { sha256 } from './review-gate-core.mjs';
-import { prepareDispositions, registerExternalReview, archiveMaterials } from './review-dispositions.mjs';
+import { prepareDispositions, registerExternalReview, archiveMaterials, resolveRepoRoot } from './review-dispositions.mjs';
 
 export const attentionUsage = '사용법: npm run review:attention -- owner/repo PR번호 [--external <외부 리뷰 기록.json>]... [--confirm <관리자가 게시한 보고서 댓글 URL 또는 ID>] [--archive <보관 폴더>]';
 
@@ -54,6 +54,8 @@ export function attentionFailureMessage(error) {
     'review-evidence-record-incomplete': '이 PR에 원문을 아직 판정하지 않은 리뷰 ledger(captured)가 있습니다. 지적이 빠질 수 있어 자료를 만들지 않습니다. 해당 대상의 리뷰 wrapper 실행을 먼저 끝내세요.',
     'review-evidence-report-mismatch': '게시한 보고서의 근거 목록·관리자 결정 hash가 지금 다시 계산한 값과 다릅니다(보고서 게시 뒤 결정 파일·근거 변경 또는 이전 형식 초안). 초안을 다시 만들어 게시하세요.',
     'review-evidence-archive': '보관 폴더가 없습니다. 관리자가 만든 기존 폴더를 지정하세요.',
+    'review-evidence-archive-busy': '보관 폴더를 다른 실행이 쓰는 중입니다(SHA256SUMS.txt.lock 존재). 실행이 끝난 뒤 다시 시도하세요. 실행 중인 작업이 없으면 lock 파일을 확인한 뒤 지우세요.',
+    'review-evidence-archive-integrity': '보관 폴더의 기존 사본이 체크섬과 다르거나 체크섬 파일이 손상되어 아무것도 쓰지 않았습니다. 보관 폴더를 확인하세요.',
     'review-decisions-invalid': '관리자 결정 파일이 처분 규칙에 맞지 않습니다(violations 참고). 처분을 적용하지 않았습니다.',
     'review-decisions-stale': '관리자 결정 파일의 대상·근거 목록이 현재와 다릅니다. 옆에 만든 새 템플릿(templatePath)을 바탕으로 결정을 다시 작성하세요. 기존 파일은 그대로입니다.',
     'review-dispositions-unresolved': '미해결 critical/high/medium 지적(이전 HEAD·외부 리뷰 포함)이 있어 확인 문구를 만들지 않습니다. 관리자 결정 파일과 10절을 확인하세요.',
@@ -78,7 +80,7 @@ export async function runAttentionCli({ argv, gh, git, files = nodeFiles, out = 
     const blockers = requireBlocked(ledger, jobLog);
     const implementedBy = description.meta['implemented-by'];
     const gitDir = dirname(paths.original);
-    const repoRoot = optionalRepoRoot(git, files);
+    const repoRoot = resolveRepoRoot(git, files);
     // 외부 리뷰 등록(초안 단계만). 원래 기록·원문 파일은 읽기만 하고 .git에 내용 주소 사본과 등록부 항목을 남긴다.
     const registered = options.external.map(recordPath => registerExternalReview({ recordPath: resolve(recordPath), target, implementedBy, gitDir, files, git, homeDir }));
     // 이 PR의 모든 리뷰 근거(이전 HEAD·base native ledger, 등록한 외부 리뷰)와 관리자 결정 파일. --external을 생략해도 등록한 근거가 포함된다.
@@ -125,13 +127,6 @@ export const issueChecker = (github, target) => async number => {
   return issue?.number === number && issue.state === 'open' && !issue.pull_request;
 };
 
-// 보고서에 옮기는 경로에서 저장소 위치를 지우기 위한 저장소 루트. 확인할 수 없으면 쓰지 않는다(홈 경로 가림은 그대로).
-function optionalRepoRoot(git, files) {
-  try {
-    const top = String(git(['rev-parse', '--show-toplevel'])).trim();
-    return isAbsolute(top) && files.exists(top) ? resolve(top) : null;
-  } catch { return null; }
-}
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   const command = name => args => execFileSync(name, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
