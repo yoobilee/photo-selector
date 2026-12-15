@@ -84,7 +84,7 @@ PR #34에서 native Codex 리뷰는 완료됐고 ledger도 `completed`였지만,
    - 초안은 `<ledger>.attention-<내용 hash 12자리>.md`에 쓴다. 같은 내용이면 같은 파일을 재사용하고 기존 파일을 덮어쓰지 않는다. 초안 생성이 실패해도 차단 결과는 그대로이며 `adminDraft.state: failed`로 알린다.
 2. 초안은 게이트가 읽는 관리자 보고서 형식(`# 독립 리뷰 보고서`, base/head SHA 포함)을 따르고 출처별로 절을 나눈다.
    - 검토 대상: 저장소·PR·구현자·위험도·base/head·fingerprint·정책 SHA·job/thread/turn·원문 SHA-256·ledger SHA-256
-   - 1 자동 게시 차단 사유, 2 코드 지적 집계(unknown 포함), 3 리뷰어가 원문에 보고한 로컬 검사(주장, 환경 원인은 "확인 안 됨"), 4 job 로그의 명령·exit 코드, 5 표준 검사(Lint·Type Check·단위·Build·E2E·게이트·verify)별 job 실행 기록과 "기록 없음/확인 불가", 6 원격 필수 CI, 7 불확실성, 8 관리자 판단(빈칸), 부록 원문 전체
+   - 1 자동 게시 차단 사유, 2 코드 지적 집계(unknown 포함), 3 리뷰어가 원문에 보고한 로컬 검사(주장, 환경 원인은 "확인 안 됨"), 4 job 로그의 명령·exit 코드, 5 표준 검사(Lint·Type Check·단위·Build·E2E·게이트·verify)별 job 실행 기록과 "기록 없음/확인 불가", 6 원격 필수 CI, 7 불확실성, 8 관리자 판단(빈칸), 9 리뷰 근거 목록, 10 지적 처분(아래 "여러 독립 리뷰 근거와 지적 처분"), 부록 원문 전체
    - plugin은 이벤트 줄을 빈 줄 없이 쓰고, 리뷰어가 쓴 글(`Assistant message`·`Review output`·`Reasoning summary`·`Final output` 등)은 빈 줄과 제목 줄로 시작하는 블록으로 쓴다. 블록에는 끝 표시가 없어 이후 줄이 실제 이벤트인지 리뷰어 글인지 구분할 수 없다. 그래서 첫 블록 이후의 명령 형식 줄은 실행 기록으로 세지 않고 "확인 불가"로만 표시한다(PR #37 리뷰 지적). 명령 문자열의 사용자 홈 경로는 `~`로 바꾼다. 리뷰 원문은 대조를 위해 그대로 둔다.
    - 표준 검사 표(5절)는 명령 전체가 그 검사의 직접 실행일 때만 센다(`npm run lint`, `npm run test -- …`, 셸 감싸기 한 겹 허용). 검색 명령(`Select-String … 'npm run lint'`), 파이프·연결·리디렉션, 잘린 명령은 세지 않고 4절 전체 명령 표에만 남긴다(PR #37 리뷰 지적).
    - 표 칸의 `|`는 `\|`로 바꿔 결과 칸이 밀리지 않게 한다. 명령 목록은 종류별로 80건까지 보여 주고, 초안이 60,000자(GitHub 댓글 상한 65,536자보다 작게)를 넘으면 명령 목록을 생략한다. 원문·대상·marker는 항상 유지하며, 그래도 넘으면 초안을 만들지 않고 실패로 알린다.
@@ -111,6 +111,7 @@ npm run review:attention -- yoobilee/photo-selector <PR번호> --confirm <게시
 - 이 PR의 댓글이고, 작성자가 admin/maintain 권한의 사용자(`User`)다. 봇·쓰기 권한 사용자의 댓글은 거부한다.
 - 본문이 보고서 제목으로 시작하고 현재 head/base SHA, 현재 ledger·원문·job에서 계산한 초안 marker, 리뷰 원문 전체를 포함한다. 다른 대상·이전 head·다른 결과의 초안은 거부한다.
 - 같은 대상의 봇 보고서가 없고, 변경 요청 리뷰와 critical/high/medium 지적이 없다. unknown은 줄이지 않고 그대로 넣는다.
+- 보고서의 근거 목록·결정 파일 hash가 지금 다시 계산한 값과 같고, 이전 HEAD·외부 리뷰를 포함한 미해결 critical/high/medium이 없다(Issue #41 PR-A, 아래 절).
 - 현재 HEAD의 필수 CI가 성공했고 workflow 출처가 맞다(`verifyEvidenceCi`).
 - 만든 확인 내용이 기존 게이트 판정 함수(`decide`)에서 통과 조건을 만족한다.
 
@@ -390,6 +391,97 @@ plugin 1.0.6은 한 리뷰 job에서 `Starting Codex Review.`, `Reviewer started
 - 리뷰어 글 블록(Reasoning summary 등)이 명령 실행 중간에 쓰이면 그 뒤 실제 명령도 확인 불가로 분류돼 차단된다. 블록 본문의 끝을 알 수 없는 로그 형식의 한계이며, 관찰한 로그 7건에서는 블록이 모든 명령 뒤에 있었다. 명령이 없거나 모든 명령이 블록 앞에 있으면 진행 블록이 있어도 완료로 판별한다(위 "재검증 지적 반영" 2).
 - 이 PR은 parser(`publicationModules`)를 바꾸므로 자기 리뷰를 자동 게시할 수 없다(`review-publication-code-mismatch`). 실제 봇 게시 canary(Issue #22)는 병합 뒤 정상 Claude 구현 PR에서 확인한다.
 - 롤백: 이 변경을 revert하면 이전 parser·wrapper로 돌아간다. 새로 생기는 로컬 파일은 `<ledger>.job-log.json`뿐이며 기존 ledger·초안은 수정하지 않는다. 새 완료 ledger에 추가한 `parserVersion` 필드는 이전 wrapper가 읽지 않는 필드다.
+
+## 여러 독립 리뷰 근거와 지적 처분 (Issue #41 PR-A)
+
+### 문제
+
+PR #46은 native 리뷰 3회(HEAD `87142b0`·`de8622d`·`ab66909`)와 사용자가 요청한 Codex CLI 독립 리뷰 3회를 거쳤다. CLI 리뷰는 이전 HEAD에서 High 1·Medium 1을 냈고 Medium은 마지막 HEAD까지 이월됐다. 관리자 보고서 8절에는 "Medium 1 (위험 수용)"을 썼지만 `/review-gate`에는 게이트 형식상 `medium: 0`만 남았다. 기존 `review:attention`은 현재 base/head의 native ledger 하나만 읽으므로 다음이 기록에서 빠질 수 있었다.
+
+- 이전 HEAD에서 나온 High·Medium(다음 리뷰가 다시 언급하지 않았다는 이유로 해결된 것처럼 보임)
+- 사용자가 요청한 외부 리뷰의 지적(GitHub에 원문 hash·연결이 없음)
+- 위험 수용한 Medium(게이트에 수용 상태가 없어 발견 수에서 사라짐)
+
+### 해결
+
+`review-dispositions.mjs`를 추가하고 `review:attention`·wrapper 차단 초안이 같은 함수를 쓴다. parser 문형, 게이트, `publicationModules`, workflow는 바꾸지 않았다.
+
+1. **근거 수집**: 같은 저장소·PR의 `.git/photo-selector-review-<대상>.json`을 모두 찾는다. 이전 HEAD·이전 base ledger도 공통 로더(`loadStoredLedger`)로 각자 기록한 대상에 대해 검증하고 fingerprint가 현재와 달라도 빼지 않는다. 다른 PR의 ledger는 넣지 않는다. 원문을 아직 판정하지 않은 `captured` ledger가 있으면 중단한다(`review-evidence-record-incomplete`). native 원문의 `[P0]`~`[P3]` 배지마다 지적 하나(ID `codex-native-<head 7자리>-<ledger key 8자리>:P<n>`)를 만들고, 저장된 집계가 배지보다 많으면 위치를 특정하지 못한 지적을 더해 줄이지 않는다. unknown·검사 실패·미실행은 각 기록의 원래 값으로 9절에 표시만 한다.
+2. **외부 리뷰 등록**: 초안 단계에서만 `--external <기록.json>`(여러 번 가능)으로 등록한다. 등록 뒤에는 `--external`을 생략해도 근거에 남는다.
+
+   ```text
+   npm run review:attention -- yoobilee/photo-selector <PR번호> --external <외부 리뷰 기록.json> [--archive <보관 폴더>]
+   ```
+
+   기록 형식(`photo-selector-external-review:v1`, 키 추가·누락 불가):
+
+   ```json
+   {
+     "format": "photo-selector-external-review:v1",
+     "repository": "yoobilee/photo-selector", "number": 46,
+     "base": "<40자리 SHA>", "head": "<40자리 SHA>", "fingerprint": null, "policySha": null,
+     "kind": "codex-cli", "reviewer": "codex",
+     "independence": "사용자가 요청한 새 Codex CLI 세션(구현 세션과 분리)",
+     "scope": "git diff <base>...<head>",
+     "completedAt": "2026-12-12T00:00:00Z",
+     "rawFile": "review-final-message.md",
+     "findings": [{ "id": "F1", "severity": "medium", "title": "…", "location": "src/…:10", "evidence": "원문 요약" }]
+   }
+   ```
+
+   - 다른 저장소·PR, 이 checkout에 없는 base/head 커밋, 구현자와 같은 리뷰어, 형식 오류는 거부한다.
+   - 원문(`rawFile`, 기록 파일 기준 상대 경로 가능)은 그대로 읽어 SHA-256을 계산한다. 원문에 토큰·키·계정 ID 같은 비밀값이 있으면, 게시되는 기록 항목에 이메일·사용자 홈 경로가 있으면 거부한다(`review-evidence-sensitive`). 원문은 게시하지 않고 로컬 사본에만 둔다. 원래 파일은 수정하지 않는다.
+   - 기록과 원문을 하나의 사본(`.git/photo-selector-review-external-<내용 SHA-256>.json`)으로 남기고 PR별 등록부(`.git/photo-selector-review-evidence-<PR 식별자>.json`)에 추가한다. 등록부는 lock 파일로 한 번에 하나만 쓰고 추가만 한다. 처음 본 native ledger도 등록부에 추가한다.
+   - 등록한 사본·native ledger가 사라지거나 바뀌었거나 등록부에 없는 사본이 있으면 `review-evidence-registry-broken`으로 중단한다. 원문을 바꿔 다시 등록하면 기존 근거는 그대로 두고 새 근거로 추가된다.
+   - 외부 리뷰의 지적 목록은 기록 작성자가 원문에서 옮긴 것이다. 원문 자체의 구조화 결과가 아니며 원문 hash로 보관본과 대조할 뿐이다(구조화 출력은 PR-D).
+3. **관리자 결정 파일(JSON)**: 근거 목록에 지적이 있으면 `.git/photo-selector-review-decisions-<대상>.json` 템플릿을 한 번 만든다. 모든 지적은 `open`(미해결)이며 도구는 이 파일을 다시 쓰지 않는다. 관리자가 직접 처분을 채운 뒤 `review:attention`을 다시 실행해 초안을 새로 만든다.
+
+   ```json
+   {
+     "format": "photo-selector-review-decisions:v1",
+     "target": { "repository": "…", "number": 46, "base": "…", "head": "…", "fingerprint": "…", "policySha": "…" },
+     "evidenceListHash": "<근거 목록 SHA-256>",
+     "note": "관리자 메모",
+     "decisions": [{ "finding": "codex-cli-…:F1", "severity": "medium", "summary": "…", "disposition": "accepted-risk",
+       "reason": "…", "verification": "…", "verifiedHead": null, "followUpIssue": 47, "duplicateOf": null }]
+   }
+   ```
+
+   | 처분 | 조건 |
+   |---|---|
+   | `open` | 기본값. 다음 리뷰가 언급하지 않은 것은 해결이 아니다 |
+   | `fixed` | 이전 HEAD에서 나온 지적만. `verifiedHead`가 현재 HEAD이고 `verification`이 있어야 함 |
+   | `false-positive` | `reason` 필수 |
+   | `accepted-risk` | Critical·High 불가. `reason`·`verification` 필수. Medium은 이 저장소의 **열린 Issue**(PR 제외) `followUpIssue` 필수(읽기 전용 조회) |
+   | `duplicate` | `duplicateOf`(대표 지적)와 연결 근거 `reason` 필수. 연쇄 통합 불가. 통합 지적의 심각도는 묶인 지적 중 가장 높은 것이고, 대표 지적의 처분을 따른다 |
+
+   - 모든 지적에 항목이 있어야 하고(빠지면 `missing-decision`), 심각도를 바꿀 수 없다(`severity-mismatch`). 위반이 하나라도 있으면 처분을 부분 적용하지 않고 위반 목록을 출력한다(`review-decisions-invalid`).
+   - 결정 파일의 대상·근거 목록 hash가 현재와 다르면(새 근거 등록·HEAD 변경) 기존 파일을 그대로 두고 옆에 새 템플릿(`*.template-<hash>.json`)을 만든 뒤 중단한다(`review-decisions-stale`).
+   - 결정 파일이 있다는 사실은 관리자가 직접 작성했다는 인증이 아니다. 관리자는 처분이 옮겨진 보고서를 본인 계정으로 게시해 판단을 확인한다. Agent는 결정 파일을 작성하거나 처분을 수용하지 않는다.
+4. **보고서**: 초안에 9절(리뷰 근거 목록: 리뷰별 종류·리뷰어·독립성·base/head·현재 대상 여부·범위·fingerprint·원문 SHA-256·지적 수·native unknown·검사 실패/미실행)과 10절(발견·고유·미해결·수정됨·오탐·위험 수용 집계, 지적별 처분·근거·후속 Issue)을 더한다. 8절(관리자 자유 작성)은 그대로다. 9절에는 근거 목록 hash와 결정 파일 hash를 담은 marker `<!-- photo-selector-review-dispositions:v1 <근거 hash> <결정 hash|none> -->`가 있다. 기록·결정 파일에서 온 글은 표 칸 문자와 `<`를 바꿔 내용을 숨기지 못하게 하고, native 지적 위치의 저장소 경로는 상대 경로로, 사용자 홈은 `~`로 바꾼다.
+5. **확인 문구 연결**: `--confirm`은 기존 검사를 모두 유지하고 다음을 더한다.
+   - 근거 목록·결정 파일을 다시 계산해, 게시한 보고서의 marker hash와 같을 때만 진행한다. 게시 뒤 결정 파일 수정, 근거 추가·삭제, 이전 형식 초안은 `review-evidence-report-mismatch`로 거부한다.
+   - 현재 HEAD native 리뷰의 critical/high/medium은 처분과 관계없이 기존처럼 `review-attention-blocking-findings`로 거부한다.
+   - 미해결 critical/high/medium(이전 HEAD·외부 리뷰 포함, 통합 기준)이 있으면 `review-dispositions-unresolved`로 거부한다.
+   - `/review-gate`의 `findings`는 미해결 지적 수와 현재 HEAD native의 원래 unknown이다. 함께 `found`(발견, 중복 포함)·`accepted`·`fixed`·`falsePositive`·`reviews`(리뷰별 종류·base/head·현재 여부·원문 SHA-256)·`evidenceListHash`·`decisionsHash`를 기록한다.
+   - **기존 게이트(`decide`)는 `findings`만 검증하고 추가 필드는 검증하지 않는다.** 이 단계는 로컬 도구의 안전장치이며 서버 강제가 아니다(서버 검증은 PR-B 관찰, PR-C 강제).
+6. **봇 경로 보호**: 이 PR에 등록한 외부 리뷰가 있으면 wrapper의 게시 완료 출력과 `review:prepare -- … --confirmation`은 봇 보고서 기준 `/review-gate` 문구를 출력하지 않는다(`review-evidence-dispositions-required`). 봇 문구는 현재 HEAD native 결과만 반영하기 때문이다. 게시·영수증 기록은 그대로 두며 관리자는 수동 리뷰 보고 절차를 쓴다. 자동 게시 판정(`decidePublication`)과 차단 사유는 바꾸지 않았다.
+7. **보관**: `--archive <기존 폴더>`를 주면 `pr<번호>-<head 12자리>/`에 native ledger·job 로그 사본·복구 기록·외부 리뷰 사본·등록부·결정 파일·근거 목록·초안(또는 확인 문구) 사본을 복사하고 `SHA256SUMS.txt`를 만든다. 원본은 읽기만 하고 보관 폴더의 기존 사본은 덮어쓰지 않는다.
+
+### 관리자 흐름
+
+1. 차단된 결과: wrapper 출력의 `adminDraft`(또는 `npm run review:attention -- <저장소> <PR번호>`)로 초안을 만든다. 외부 리뷰가 있으면 이 단계에서 `--external`로 등록한다.
+2. 지적이 있으면 출력의 `nextSteps` 0단계에 나온 결정 파일을 관리자가 직접 작성하고, 같은 명령을 다시 실행해 처분이 반영된 초안을 만든다(Low만 있으면 미해결로 두어도 확인 문구를 만들 수 있다).
+3. 관리자가 초안을 본인 계정으로 게시하고, `--confirm <댓글 URL>`로 확인 문구 파일을 만든 뒤 직접 게시한다. High는 `/merge-approve`도 관리자가 직접 작성한다.
+
+### 유지한 경계와 한계
+
+- 등록하지 않은 리뷰(다른 기기·세션·worktree에서 실행하고 등록하지 않은 리뷰)의 존재나 부재는 증명하지 못한다. 근거는 이 checkout의 `.git`(worktree는 그 worktree의 git 디렉터리)에 있는 기록뿐이다. 등록부와 사본을 함께 지우면 로컬에서는 알 수 없고, 이미 게시한 보고서의 근거 hash와 달라지는 것으로만 드러난다.
+- 로컬 기록·결정 파일은 같은 기기의 사용자·Agent가 바꿀 수 있는 미인증 자료다. 관리자와 Agent가 같은 GitHub 인증을 공유하는 문제는 해결하지 않았다.
+- 봇 게시 경로는 이전 HEAD native 지적을 반영하지 않는다. 등록한 외부 리뷰가 있을 때만 확인 문구를 막는다. 현재 HEAD가 깨끗하고 외부 리뷰가 없는 PR은 이전처럼 봇 보고서로 확인한다.
+- native 리뷰가 차단되지 않은 결과(자동 게시 대상)에는 `review:attention`을 쓸 수 없다(`review-attention-not-blocked`). 그런 PR에 외부 리뷰를 등록하려면 수동 리뷰 보고 절차를 쓴다.
+- `/review-gate`의 추가 필드와 `accepted` 상태는 게이트가 검증하지 않는다. 관리자가 확인 문구를 손으로 바꿔도 게이트는 `findings`만 본다.
+- 롤백: 이 변경을 revert하면 이전 `review:attention`으로 돌아간다. 새 로컬 파일(등록부·외부 리뷰 사본·결정 파일·템플릿·보관 사본)은 이전 코드가 읽지 않으며, 기존 ledger·job 로그·게시 댓글은 수정하지 않았다. 이미 게시한 새 형식 `/review-gate`는 기존 게이트에서 그대로 유효하다(추가 필드 무시).
 
 ## 실패·중복·복구
 

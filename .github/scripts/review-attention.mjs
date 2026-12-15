@@ -1,5 +1,6 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { canonical, same, validatePluginResult, localReportsForTarget, verifyEvidenceCi, pluginResultVersion } from './review-evidence-source.mjs';
 import { decide, isReportBody, normalizeNewlines, parseConfirmation, reportHash, sha256 } from './review-gate-core.mjs';
 import { permissionReader } from './review-gate.mjs';
@@ -18,6 +19,15 @@ export const nodeFiles = {
   exists: existsSync,
   read: path => readFileSync(path, 'utf8'),
   writeNew: (path, content) => writeFileSync(path, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' }),
+  // 리뷰 근거 등록부·보관 사본(review-dispositions.mjs)용. 원본 ledger·job 로그 사본에는 쓰지 않는다.
+  list: path => readdirSync(path),
+  replace: (path, content) => {
+    const temporary = `${path}.${randomUUID()}.tmp`;
+    writeFileSync(temporary, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    try { renameSync(temporary, path); } catch (error) { rmSync(temporary, { force: true }); throw error; }
+  },
+  remove: path => rmSync(path, { force: true }),
+  mkdir: path => mkdirSync(path, { recursive: true, mode: 0o700 }),
 };
 
 const stop = (code, message) => { throw Object.assign(new Error(message), { code }); };
@@ -658,8 +668,10 @@ export function buildAttentionDraft(input, listLimit = maxListedCommands) {
     '- [ ] unknown·리뷰어 로컬 검사 실패의 원인 판단: (작성)',
     '- [ ] 원격 CI·별도 검증을 보완 근거로 인정하는가: (작성)',
     '- [ ] 미실행 검사와 남은 위험의 후속 처리: (작성)',
-    '- 판단 메모: (작성)',
-    '', '## 부록. Codex 리뷰 원문', '', `원문 SHA-256: \`${result.source.outputHash}\``, '');
+    '- 판단 메모: (작성)');
+  // 리뷰 근거 목록·지적 처분(review-dispositions.mjs). 지적별 처분은 관리자 결정 파일에서 옮기며 이 절은 수정하지 않는다(hash marker로 대조).
+  if (input.dispositions) lines.push('', input.dispositions.text.trimEnd());
+  lines.push('', '## 부록. Codex 리뷰 원문', '', `원문 SHA-256: \`${result.source.outputHash}\``, '');
   const marker = fence(result.report);
   lines.push(`${marker}text`, result.report, marker, '');
   const body = lines.join('\n');
@@ -671,9 +683,10 @@ export function buildAttentionDraft(input, listLimit = maxListedCommands) {
 }
 
 // 관리자가 실행할 다음 단계. Agent는 이 명령을 대신 실행하지 않는다.
-export function adminNextSteps({ target, draftPath }) {
+export function adminNextSteps({ target, draftPath, decisionsPath = null }) {
   const pr = `${target.number} --repo ${target.repository}`;
   return [
+    ...(decisionsPath ? [`0. 지적 처분은 관리자가 결정 파일(JSON)에 직접 작성하고(기본값 미해결) 이 명령을 다시 실행해 초안을 새로 만듭니다: ${decisionsPath}`] : []),
     `1. 초안을 열어 원문·기록을 확인하고 "8. 관리자 판단"을 작성합니다: ${draftPath}`,
     `2. 관리자가 직접 게시합니다: gh pr comment ${pr} --body-file "${draftPath}"`,
     `3. 게시한 댓글 URL로 확인 문구를 준비합니다: npm run review:attention -- ${target.repository} ${target.number} --confirm <댓글 URL>`,
@@ -682,7 +695,7 @@ export function adminNextSteps({ target, draftPath }) {
 }
 
 // 관리자가 게시한 보고서 댓글이 이 초안에서 나왔고 현재 대상·결과와 맞는지 확인한 뒤 `/review-gate` 문구만 만든다.
-export async function prepareAttentionConfirmation({ github, packet, state, ledger, commentRef }) {
+export async function prepareAttentionConfirmation({ github, packet, state, ledger, commentRef, dispositions }) {
   const { target } = packet;
   const { description } = state.evaluation;
   const prefix = `https://github.com/${target.repository}/pull/${target.number}#issuecomment-`;
@@ -701,12 +714,22 @@ export async function prepareAttentionConfirmation({ github, packet, state, ledg
   // 저장 결과와 현재 재해석 중 큰 지적 수를 쓴다. 해석이 같으면 저장 결과와 같다. 재해석으로 unknown·지적을 줄이지 않는다.
   const findings = (ledger.interpretation ?? interpretStoredResult(ledger.result, ledger.storedParserVersion ?? null)).effectiveFindings;
   if (state.evaluation.blocked || blockingLevels.some(level => findings[level] !== 0)) stop('review-attention-blocking-findings', '미해결 차단 지적');
+  // 리뷰 근거 목록·관리자 결정(review-dispositions.mjs). 게시한 보고서가 지금 다시 계산한 근거 목록·결정 파일과 같은 것이어야 한다.
+  // 보고서 게시 뒤 결정 파일을 바꾸거나 근거가 추가·삭제되면 hash가 달라져 이전 보고서를 재사용하지 않는다.
+  if (!dispositions) stop('review-attention-gate-mismatch', '리뷰 근거 목록 없음');
+  if (!body.includes(dispositions.rendered.marker)) stop('review-evidence-report-mismatch', '보고서의 근거 목록·결정 hash가 현재와 다름');
+  if (!dispositions.rendered.status.ok) stop('review-dispositions-unresolved', '미해결 critical/high/medium 지적');
   // 독립 리뷰 계약은 공통 로더가 모든 기록에서 확인했다. 확인 문구 직전에도 역할·리뷰어를 다시 대조한다(모순 기록을 통과로 만들지 않음).
   if (ledger.result.role !== 'independent' || ledger.result.reviewer !== 'codex' || ledger.result.reviewer !== description.reviewer) stop('review-attention-gate-mismatch', 'reviewer 불일치');
   try { await verifyEvidenceCi({ github, repo: state.repo, pr: state.current, config: state.config, checkRuns: state.checkRuns }); } catch { stop('review-attention-ci', '필수 CI 미통과·출처 불명확'); }
   const evidenceHash = reportHash(body);
+  // findings는 기존 게이트가 검증하는 값이다: 지적은 미해결(중복 통합 기준) 수, unknown은 현재 HEAD native 기록의 원래 값.
+  // 그 밖의 필드(found·accepted·fixed·falsePositive·reviews·evidenceListHash·decisionsHash)는 게이트가 검증하지 않는 로컬 기록이다.
+  const fields = dispositions.fields;
+  if (fields.findings.unknown !== findings.unknown) stop('review-attention-gate-mismatch', 'unknown 불일치');
   const confirmation = { fingerprint: target.fingerprint, decision: 'pass', reviewer: description.reviewer, reviewComplete: true,
-    evidence: `${prefix}${id}`, evidenceHash, findings };
+    evidence: `${prefix}${id}`, evidenceHash, findings: fields.findings, found: fields.found, accepted: fields.accepted, fixed: fields.fixed,
+    falsePositive: fields.falsePositive, reviews: fields.reviews, evidenceListHash: fields.evidenceListHash, decisionsHash: fields.decisionsHash };
   // 기존 게이트 판정 함수로 같은 형식이 통과 조건을 만족하는지 미리 확인한다. 실제 판정은 관리자 게시 후 게이트가 한다.
   if (decide(description, confirmation, { body, hash: evidenceHash }).state !== 'success') stop('review-attention-gate-mismatch', '게이트 형식 불일치');
   // 게이트는 가장 최근 관리자 `/review-gate`만 확인으로 읽는다. 게이트가 실제로 고른 댓글과 같을 때만 완료로 안내한다.

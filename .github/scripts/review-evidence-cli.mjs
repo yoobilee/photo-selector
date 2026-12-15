@@ -33,7 +33,7 @@ export function createEvidenceGitHub(gh, repository) {
 }
 
 export async function runEvidenceCli({ argv, gh, readFile = readFileSync, out = console.log, err = console.error,
-  beforeDispatch = async () => {} }) {
+  beforeDispatch = async () => {}, beforeConfirmation = async () => {} }) {
   const options = parseEvidenceArgs(argv);
   if (!options) { err(usage); return 1; }
   try {
@@ -46,6 +46,8 @@ export async function runEvidenceCli({ argv, gh, readFile = readFileSync, out = 
     }
     const github = createEvidenceGitHub(gh, options.repository);
     if (options.confirmation) {
+      // 등록한 외부 리뷰가 있는 PR이면 봇 보고서 기준 확인 문구를 만들지 않는다(Issue #41 PR-A, review-dispositions.mjs).
+      await beforeConfirmation({ repository: options.repository, number: options.number });
       out(JSON.stringify(await prepareLocalConfirmation({ github, repository: options.repository, number: options.number }), null, 2));
       return 0;
     }
@@ -86,5 +88,9 @@ export async function runEvidenceCli({ argv, gh, readFile = readFileSync, out = 
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   const gh = args => execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024 });
-  process.exitCode = await runEvidenceCli({ argv: process.argv.slice(2), gh });
+  const { assertNoRegisteredExternalReviews } = await import('./review-dispositions.mjs');
+  const { nodeFiles } = await import('./review-attention.mjs');
+  const gitDir = () => resolve(execFileSync('git', ['rev-parse', '--git-dir'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }).trim());
+  process.exitCode = await runEvidenceCli({ argv: process.argv.slice(2), gh,
+    beforeConfirmation: async pr => assertNoRegisteredExternalReviews({ gitDir: gitDir(), pr, files: nodeFiles }) });
 }

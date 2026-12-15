@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync, unlinkSync, openSync, closeSync } from 'node:fs';
-import { resolve, join } from 'node:path';
+import { resolve, join, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { collectReviewPacket, prepareLocalConfirmation } from './review-evidence.mjs';
 import { createEvidenceGitHub, runEvidenceCli } from './review-evidence-cli.mjs';
@@ -14,6 +14,8 @@ import { homedir } from 'node:os';
 import { ledgerKey, attentionPaths, readAttentionLedger, captureJobLog, buildAttentionDraft, writeNewOrSame, adminNextSteps, nodeFiles,
   requireBlocked, blockedState, jobLogSummary, interpretStoredResult, interpretationSummary, loadStoredLedger,
   publicationState, decidePublication } from './review-attention.mjs';
+import { assertNoRegisteredExternalReviews, prepareDispositions } from './review-dispositions.mjs';
+import { issueChecker } from './review-attention-cli.mjs';
 
 // CLI에는 원시 오류/API 응답 대신 이 고정 안내만 출력한다.
 export function pluginPublicationFailureMessage(error) {
@@ -25,6 +27,7 @@ export function pluginPublicationFailureMessage(error) {
     'review-recovery-manual': '원본 ledger·v2 복구 기록·v3 복구 기록이 서로 맞지 않거나(대상·세션·job·원문·hash·형식), 독립 리뷰 계약(역할 independent·리뷰어 codex·출처)과 다르거나, 원본·v2 복구 기록에 게시 요청 기록이 있거나 불명확해 중단했습니다. 기존 ledger·복구 파일을 수정하지 않았으며 자동 재해석·재요청·모델 호출을 하지 않습니다. 이 기록은 유효한 독립 리뷰로 쓰지 않으며 관리자 초안·확인 문구도 만들지 않습니다. 실제 댓글·Actions·영수증을 사람이 확인하고 수동 리뷰 보고 절차를 사용하세요.',
     'review-recovery-retired': '--recover 자동 복구는 중단됐습니다. 구형 v2 결과·이전 parser 기록·기존 복구 기록은 새로 자동 게시하지 않고 관리자 검토 전용입니다. 기존 ledger·복구 파일을 수정하지 않았고 GitHub 조회·리뷰 호출·게시 요청도 하지 않았습니다. 관리자 검토 초안은 npm run review:attention -- owner/repo PR번호로 만드세요(새 리뷰를 호출하지 않음). 기록이 서로 맞지 않거나 독립 리뷰 계약(역할·리뷰어·출처)과 다르면 초안을 만들지 않으니 수동 리뷰 보고 절차를 사용하세요. 이미 게시 요청한 결과의 영수증은 --recover 없이 같은 명령으로 새 요청 없이 확인합니다.',
     'review-parser-mismatch': '이미 게시 요청한 결과의 판정이 현재 parser·이전 기록과 다르거나 자동 게시 차단 사유가 있습니다. 저장 결과를 바꾸거나 다시 요청·영수증 기록하지 않았습니다. 실제 Actions·봇 댓글·영수증을 사람이 확인하세요.',
+    'review-evidence-dispositions-required': '이 PR에 등록한 외부 리뷰가 있어 봇 보고서 기준 확인 문구를 출력하지 않았습니다. 봇 경로의 확인 문구는 현재 HEAD native 결과만 반영해 외부 리뷰 지적의 처분을 담지 못합니다. 게시·영수증 기록은 그대로이며, 관리자가 수동 리뷰 보고 절차로 외부 리뷰 지적의 처분과 함께 확인하세요.',
     'review-report-too-large': '리뷰 원문이 16000바이트를 초과했습니다. .git의 captured ledger에 원문·job을 보존했으며 자동 게시하지 않습니다.',
   };
   return Object.hasOwn(messages, error?.code) ? messages[error.code] : '리뷰 수집/게시 중단. 완료·대상·형식·기존 ledger와 Actions를 확인하세요. 자동 재시도·추가 AI 호출·관리자 확인·승인은 하지 않습니다. 원시 오류는 출력하지 않습니다.';
@@ -96,16 +99,20 @@ function readJobLog({ plugin, result, paths, files, now }) {
 
 // 차단된 결과의 관리자 검토 초안. 완료 ledger는 읽기만 하고 job 로그 사본·초안은 별도 파일에 쓴다.
 // 초안을 만들지 못해도 차단 상태(종료 코드 2)는 그대로이며 실패를 숨기지 않는다.
-function prepareAdminDraft({ paths, target, description, checks, jobLog, files, homeDir }) {
+// 초안에는 review:attention과 같은 리뷰 근거 목록·지적 처분(review-dispositions.mjs)을 넣는다. 근거·결정 파일 문제로 만들지 못하면 실패로 둔다.
+async function prepareAdminDraft({ paths, target, description, checks, jobLog, files, homeDir, github }) {
   try {
-    const ledger = readAttentionLedger({ paths, target, implementedBy: description.meta['implemented-by'], files, ignoreLock: true });
+    const implementedBy = description.meta['implemented-by'];
+    const ledger = readAttentionLedger({ paths, target, implementedBy, files, ignoreLock: true });
     const blockers = requireBlocked(ledger, jobLog);
-    const draft = buildAttentionDraft({ target, risk: description.risk, implementedBy: description.meta['implemented-by'], result: ledger.result,
-      blockers, ledger, jobLog, remoteChecks: checks, homeDir });
+    const dispositions = await prepareDispositions({ gitDir: dirname(paths.original), target, implementedBy, currentLedger: ledger, files, homeDir,
+      checkIssue: issueChecker(github, target) });
+    const draft = buildAttentionDraft({ target, risk: description.risk, implementedBy, result: ledger.result,
+      blockers, ledger, jobLog, remoteChecks: checks, homeDir, dispositions: dispositions.rendered });
     const draftPath = paths.draft(draft.sha256);
     writeNewOrSame(files, draftPath, draft.body);
     return { state: 'ready', draftPath, draftSha256: draft.sha256, draftKey: draft.key, jobLog: { status: jobLog.status, reason: jobLog.reason ?? null },
-      nextSteps: adminNextSteps({ target, draftPath }), published: false, approved: false };
+      evidence: dispositions.summary, nextSteps: adminNextSteps({ target, draftPath, decisionsPath: dispositions.decisions.path }), published: false, approved: false };
   } catch {
     return { state: 'failed', reason: '관리자 검토 초안을 만들지 못했습니다. 원본 ledger는 그대로이며 npm run review:attention으로 다시 시도하거나 수동 리뷰 보고 절차를 사용하세요.', published: false, approved: false };
   }
@@ -134,6 +141,8 @@ export async function runPluginPublication({ options, gh, git, plugin, out = con
   // 이전 wrapper가 만든 복구 기록(v2 `.recovered.json`, v3 `.recovered.v3.json`)은 읽기만 하고 수정·삭제하지 않는다.
   const paths = attentionPaths(resolve(path));
   const lockPath = `${path}.lock`;
+  // 등록한 외부 리뷰가 있는 PR에서는 봇 보고서 기준 확인 문구(현재 HEAD native 결과만 반영)를 출력하지 않는다(Issue #41 PR-A).
+  const externalGuard = () => assertNoRegisteredExternalReviews({ gitDir: dirname(paths.original), pr: { repository: target.repository, number: target.number }, files });
   const lock = openSync(lockPath, 'wx', 0o600); closeSync(lock);
   try {
     let latestChecks = initial.packet.checks;
@@ -153,6 +162,7 @@ export async function runPluginPublication({ options, gh, git, plugin, out = con
         const existing = localReportsForTarget(initial.state.comments, target).length > 0;
         if (existing) {
           // 다른 checkout/세션에서 이미 게시한 결과도 원격 영수증으로 확인한다. 로컬 ledger가 없다고 새 리뷰하지 않는다.
+          externalGuard();
           out(JSON.stringify({ state: 'published-awaiting-human', ...await prepareLocalConfirmation({ github, repository: options.repository, number: options.number }) }, null, 2));
           return 0;
         }
@@ -190,8 +200,8 @@ export async function runPluginPublication({ options, gh, git, plugin, out = con
     const load = () => loadStoredLedger({ paths, target, implementedBy: 'claude', files, session: options.session, ignoreLock: true });
     const stored = load();
     const { result, interpretation } = stored;
-    const blocked = (blockers, jobLog) => {
-      const adminDraft = prepareAdminDraft({ paths, target, description: initial.state.evaluation.description, checks: latestChecks, jobLog, files, homeDir });
+    const blocked = async (blockers, jobLog) => {
+      const adminDraft = await prepareAdminDraft({ paths, target, description: initial.state.evaluation.description, checks: latestChecks, jobLog, files, homeDir, github });
       out(JSON.stringify({ ...attentionOutput(result, blockers, jobLog, homeDir, interpretation), adminDraft }, null, 2));
       return 2;
     };
@@ -212,7 +222,7 @@ export async function runPluginPublication({ options, gh, git, plugin, out = con
       },
       jobLog: () => readJobLog({ plugin, result, paths, files, now }) });
     if (decision.action === 'stop') throw Object.assign(new Error('게시 이력 불명확 또는 게시 요청한 결과의 판정 불일치'), { code: decision.code });
-    if (decision.action === 'blocked') return blocked(decision.blockers, decision.jobLog);
+    if (decision.action === 'blocked') return await blocked(decision.blockers, decision.jobLog);
     // dispatch는 최신 원본 완료 기록에서만 일어나므로 요청·영수증 기록은 원본 ledger에만 쓴다.
     const recordedPublication = () => {
       try { return publicationState(JSON.parse(readFileSync(path, 'utf8')), 'original'); } catch { return 'unclear'; }
@@ -274,6 +284,7 @@ export async function runPluginPublication({ options, gh, git, plugin, out = con
         // 판정 기록인 원본 ledger에만 쓴다. 복구 기록(이전 wrapper가 게시 요청한 결과)은 보존 대상이라 영수증을 확인만 하고 쓰지 않는다.
         writeFileSync(path, JSON.stringify({ ...record.ledger, publicationRequested: true, publication }), { mode: 0o600 });
       }
+      externalGuard();
       out(JSON.stringify({ state: 'published-awaiting-human', ...confirmed }, null, 2));
       return 0;
     }

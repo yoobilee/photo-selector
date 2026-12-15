@@ -1,0 +1,562 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, readdirSync, unlinkSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { localFixture, pr28Report, pr40FinalReport, pr40FinalJobLog, cleanJobLog } from './review-local-fixture.mjs';
+import { runPluginPublication } from './review-plugin-cli.mjs';
+import { runAttentionCli, attentionFailureMessage } from './review-attention-cli.mjs';
+import { ledgerFileName, nodeFiles } from './review-attention.mjs';
+import { runEvidenceCli } from './review-evidence-cli.mjs';
+import { analyzeReviewText, parserVersion } from './review-result-parser.mjs';
+import { parseConfirmation, reportHash, sha256 } from './review-gate-core.mjs';
+import { evaluateDecisions, sensitiveKinds, registryFileName, assertNoRegisteredExternalReviews, externalFormat } from './review-dispositions.mjs';
+
+// Issue #41 PR-A: 여러 독립 리뷰 근거와 관리자 지적 처분. 원본 ledger는 읽기만 하고, 처분은 관리자 결정 파일(JSON)에만 있으며 기본값은 미해결이다.
+// PR #46의 실제 흐름(native 3회 + 사용자가 요청한 CLI 독립 리뷰 3회, 이전 HEAD의 High·Medium, 위험 수용 Medium)을 식별 정보 없이 재현한다.
+
+const home = 'C:\\Users\\tester';
+const repoRoot = `${home}\\work\\repo`;
+const admin = { id: 1, login: 'owner', type: 'User' };
+const zero = { critical: 0, high: 0, medium: 0, low: 0 };
+const writes = calls => calls.filter(args => args[0] !== 'api' || args.includes('-X') || args.includes('--method')
+  || (args[1] !== 'graphql' && args.includes('-f')) || args.some(value => /^query=\s*mutation/.test(String(value))));
+
+// PR #46 재현용 HEAD(식별 정보 없음). h1·h2는 이전 HEAD, 현재 HEAD는 fixture의 target.head다.
+const h1 = '1'.repeat(40);
+const h2 = '2'.repeat(40);
+
+async function setup(t, { report = pr40FinalReport, log = pr40FinalJobLog(report) } = {}) {
+  const f = localFixture();
+  const { target } = await f.result();
+  const directory = mkdtempSync(join(tmpdir(), 'review-dispositions-test-'));
+  const inputs = mkdtempSync(join(tmpdir(), 'review-dispositions-input-'));
+  t.after(() => { rmSync(directory, { recursive: true, force: true }); rmSync(inputs, { recursive: true, force: true }); });
+  const ledgerPath = join(directory, ledgerFileName(target));
+  const logPath = join(inputs, 'job-1.log');
+  if (log !== null) writeFileSync(logPath, log);
+  const output = { review: 'Review', threadId: 'thread-1', target: { mode: 'branch', baseRef: target.base }, codex: { status: 0, stdout: report } };
+  const job = { id: 'job-1', kind: 'review', status: 'completed', sessionId: 'session-1', threadId: 'thread-1', turnId: 'turn-1',
+    createdAt: '2026-11-09T00:00:01Z', completedAt: '2026-11-09T00:01:00Z', result: output, logFile: logPath };
+  const calls = { reviews: 0 };
+  const plugin = args => {
+    if (args[0] === 'review') { calls.reviews++; return output; }
+    return { job: { status: 'completed' }, storedJob: job };
+  };
+  // 후속 Issue 조회(읽기 전용). 47은 열린 Issue, 48은 닫힌 Issue, 49는 PR이다.
+  const issues = { 47: { number: 47, state: 'open' }, 48: { number: 48, state: 'closed' }, 49: { number: 49, state: 'open', pull_request: {} } };
+  const ghCalls = [];
+  const gh = args => {
+    ghCalls.push(args);
+    const issue = args[0] === 'api' && /^repos\/owner\/repo\/issues\/(\d+)$/.exec(args[1] ?? '');
+    if (issue) { if (!issues[issue[1]]) throw Object.assign(new Error('Not Found'), { stderr: '(HTTP 404)' }); return JSON.stringify(issues[issue[1]]); }
+    return f.gh(args);
+  };
+  const commits = new Set([target.head, target.base, h1, h2]);
+  const git = args => {
+    if (args[1] === '--git-path') return join(directory, args[2]);
+    if (args[0] === 'cat-file') { if (!commits.has(args.at(-1))) throw new Error('missing'); return 'commit\n'; }
+    if (args[1] === '--show-toplevel') return repoRoot;
+    return args.at(-1) === 'HEAD' ? target.head : target.base;
+  };
+  const outputs = []; const cliOut = []; const cliErr = [];
+  const publish = () => runPluginPublication({ options: { repository: 'owner/repo', number: 1, session: 'session-1' }, gh, git, plugin,
+    now: () => '2026-11-09T00:00:00Z', maxPolls: 1, sleep: async () => {}, out: text => outputs.push(JSON.parse(text)), homeDir: home });
+  const attention = (...extra) => runAttentionCli({ argv: ['owner/repo', '1', ...extra], gh, git, homeDir: home,
+    files: { ...nodeFiles, exists: path => path === repoRoot || nodeFiles.exists(path) },
+    out: text => cliOut.push(JSON.parse(text)), err: text => cliErr.push(text) });
+  let nextId = 400;
+  const post = (body, user = admin) => {
+    const id = nextId++;
+    f.comments.push({ id, user, created_at: '2026-11-10T00:05:00Z', updated_at: '2026-11-10T00:05:00Z', body,
+      html_url: `https://github.com/owner/repo/pull/1#issuecomment-${id}` });
+    return `https://github.com/owner/repo/pull/1#issuecomment-${id}`;
+  };
+  const snapshot = () => Object.fromEntries(readdirSync(directory).sort().map(name => [name, readFileSync(join(directory, name), 'utf8')]));
+  const s = { f, target, directory, inputs, ledgerPath, calls, ghCalls, gh, git, publish, attention, outputs, cliOut, cliErr, post, snapshot, commits };
+  // 이전 HEAD의 native 완료 ledger(현재 HEAD ledger와 같은 세션·job 형식, 대상·원문만 다름).
+  s.priorNative = ({ head, base = target.base, report: priorReport, fingerprint = sha256(`fp-${head}`), parser = parserVersion, number = 1, repository = 'owner/repo' }) => {
+    const current = JSON.parse(readFileSync(ledgerPath, 'utf8')).result;
+    const priorTarget = { ...target, repository, number, head, base, fingerprint };
+    const parsed = analyzeReviewText(priorReport);
+    const result = { ...structuredClone(current), target: priorTarget, report: priorReport, findings: parsed.findings, reviewerChecks: parsed.reviewerChecks,
+      source: { ...current.source, outputHash: reportHash(priorReport) } };
+    const ledger = { state: 'completed', target: priorTarget, session: 'session-1', result, ...(parser === null ? {} : { parserVersion: parser }) };
+    const path = join(directory, ledgerFileName(priorTarget));
+    writeFileSync(path, JSON.stringify(ledger));
+    return path;
+  };
+  // 사용자가 요청한 외부 리뷰(예: Codex CLI) 기록과 원문 파일. 등록 전 원래 파일은 저장소 밖 입력 폴더에 있다.
+  s.externalRecord = (name, { head = target.head, base = target.base, findings = [], raw = `Review of ${head.slice(0, 7)}\n`, ...extra } = {}) => {
+    writeFileSync(join(inputs, `${name}.md`), raw);
+    const record = { format: externalFormat, repository: 'owner/repo', number: 1, base, head, fingerprint: null, policySha: null, kind: 'codex-cli', reviewer: 'codex',
+      independence: '사용자가 요청한 새 Codex CLI 세션(구현 세션과 분리)', scope: `git diff ${base.slice(0, 7)}...${head.slice(0, 7)}`,
+      completedAt: extra.completedAt ?? '2026-12-01T00:00:00Z', rawFile: `${name}.md`, findings, ...extra };
+    const path = join(inputs, `${name}.json`);
+    writeFileSync(path, JSON.stringify(record, null, 2));
+    return path;
+  };
+  s.decisionsPath = () => join(directory, readdirSync(directory).find(name => /^photo-selector-review-decisions-[a-f0-9]{64}\.json$/.test(name)));
+  s.readDecisions = () => JSON.parse(readFileSync(s.decisionsPath(), 'utf8'));
+  // 관리자가 결정 파일을 직접 고치는 단계(테스트에서는 관리자 역할). 도구는 이 파일을 쓰지 않는다.
+  s.decide = (edit, note = '') => {
+    const decisions = s.readDecisions();
+    decisions.note = note;
+    for (const entry of decisions.decisions) Object.assign(entry, edit(entry) ?? {});
+    writeFileSync(s.decisionsPath(), `${JSON.stringify(decisions, null, 2)}\n`);
+  };
+  s.draft = async (...extra) => { assert.equal(await s.attention(...extra), 0, s.cliErr.at(-1)); return readFileSync(s.cliOut.at(-1).draftPath, 'utf8'); };
+  // 마지막 실패 안내(규칙 위반 상세 JSON은 그 뒤에 따로 출력된다).
+  s.failure = code => assert.equal(s.cliErr.filter(text => !text.startsWith('{')).at(-1), attentionFailureMessage({ code }), s.cliErr.at(-1));
+  return s;
+}
+
+const cliFinding = (id, severity, title) => ({ id, severity, title, location: 'src/lib/example.ts:10', evidence: `${title} (원문 발췌 요약)` });
+
+// ---------------------------------------------------------------------------------------------------------------------
+
+test('PR #46 재현: 이전 HEAD High·Medium과 외부 CLI 리뷰가 처분 없이 사라지지 않고, 관리자 결정 후에만 위험 수용 Medium을 기록한 확인 문구를 만듦', async t => {
+  const s = await setup(t);
+  assert.equal(await s.publish(), 2); // 현재 HEAD native: unknown 1(자동 게시 차단)
+  const ledgerText = readFileSync(s.ledgerPath, 'utf8');
+  // native 이전 HEAD 2회(h1 unknown, h2 지적 없음) + CLI 3회(h1: H1 M1 L1, h2: M1 이월 L2, 현재: M1 이월)
+  const priorPaths = [s.priorNative({ head: h1, report: pr40FinalReport }), s.priorNative({ head: h2, report: 'No actionable defects were found. Lint passed. Build and E2E were not run.' })];
+  const priorTexts = priorPaths.map(path => readFileSync(path, 'utf8'));
+  const cli1 = s.externalRecord('cli-h1', { head: h1, completedAt: '2026-12-10T00:00:00Z', findings: [cliFinding('F1', 'high', '고해상도 원본 디코딩 예산 초과'),
+    cliFinding('F2', 'medium', '동시 디코딩 상한 미적용 경로'), cliFinding('F3', 'low', '주석 오타')] });
+  const cli2 = s.externalRecord('cli-h2', { head: h2, completedAt: '2026-12-11T00:00:00Z', findings: [cliFinding('F1', 'medium', '동시 디코딩 상한 미적용 경로(이월)'),
+    cliFinding('F2', 'low', '로그 문구'), cliFinding('F3', 'low', '테스트 이름')] });
+  const cli3 = s.externalRecord('cli-h3', { completedAt: '2026-12-12T00:00:00Z', findings: [cliFinding('F1', 'medium', '동시 디코딩 상한 미적용 경로(이월)')] });
+  const draft = await s.draft('--external', cli1, '--external', cli2, '--external', cli3);
+  const out = s.cliOut.at(-1);
+  assert.deepEqual(out.registered.map(item => item.state), ['registered', 'registered', 'registered']);
+  assert.equal(out.evidence.reviews, 6); assert.equal(out.evidence.decisionsState, 'template-created');
+  assert.deepEqual(out.evidence.counts.found, { critical: 0, high: 1, medium: 3, low: 3 });
+  assert.deepEqual(out.evidence.counts.open, { critical: 0, high: 1, medium: 3, low: 3 });
+  assert.equal(out.evidence.confirmable.ok, false);
+  assert.match(draft, /## 9\. 리뷰 근거 목록/); assert.match(draft, /## 10\. 지적 처분/);
+  assert.match(draft, /\| 발견\(모든 리뷰 기록의 원래 지적 수, 중복 포함\) \| 0 \| 1 \| 3 \| 3 \|/);
+  assert.match(draft, /아니오\(이전 HEAD·base\)/);
+  // 템플릿은 모든 지적을 미해결로 둔다(AI가 처분을 채우지 않음).
+  assert.ok(s.readDecisions().decisions.every(entry => entry.disposition === 'open' && entry.reason === '' && entry.followUpIssue === null));
+  // 처분 없이 게시한 초안으로는 확인 문구를 만들지 않는다(이전 HEAD High·외부 Medium 미해결).
+  assert.equal(await s.attention('--confirm', s.post(draft)), 1); s.failure('review-dispositions-unresolved');
+
+  // 관리자 결정: h1 High는 현재 HEAD 검증으로 수정됨, Medium 3건은 같은 지적으로 통합 후 후속 Issue와 함께 위험 수용, Low는 오탐·미해결.
+  const ids = s.readDecisions().decisions.map(entry => entry.finding);
+  const mediumCanonical = ids.find(id => id.startsWith('codex-cli-') && id.includes(s.target.head.slice(0, 7)) && id.endsWith(':F1'));
+  s.decide(entry => {
+    if (entry.severity === 'high') return { disposition: 'fixed', verification: '현재 HEAD에서 42MP 2장 동시 분석 10/10 통과(별도 실기기 기록)', verifiedHead: s.target.head };
+    if (entry.severity === 'medium' && entry.finding === mediumCanonical) return { disposition: 'accepted-risk', reason: '실제 영향은 저사양 기기의 대기 시간 증가에 한정', verification: 'iPhone 13 10/10, 원격 CI 성공', followUpIssue: 47 };
+    if (entry.severity === 'medium') return { disposition: 'duplicate', duplicateOf: mediumCanonical, reason: '같은 코드 경로의 이월 지적(원문 F1 대조)' };
+    if (entry.finding.endsWith(':F3') && entry.finding.includes(h1.slice(0, 7))) return { disposition: 'false-positive', reason: '해당 주석은 이번 변경에 없음' };
+    return null;
+  }, 'PR #46 재현: Medium 1건 위험 수용(#47)');
+  const decided = await s.draft();
+  const summary = s.cliOut.at(-1).evidence;
+  assert.equal(summary.decisionsState, 'existing');
+  assert.deepEqual(summary.counts.open, { critical: 0, high: 0, medium: 0, low: 2 });
+  assert.deepEqual(summary.counts.acceptedRisk, { critical: 0, high: 0, medium: 1, low: 0 });
+  assert.deepEqual(summary.counts.fixed, { critical: 0, high: 1, medium: 0, low: 0 });
+  assert.deepEqual(summary.counts.distinct, { critical: 0, high: 1, medium: 1, low: 3 });
+  assert.match(decided, /\| 위험 수용 \| [^\n]* \| #47 \|/); assert.match(decided, /결정 파일 메모: PR #46 재현/);
+  const url = s.post(decided);
+  assert.equal(await s.attention('--confirm', url), 0, s.cliErr.at(-1));
+  const prepared = s.cliOut.at(-1);
+  // 게이트가 검증하는 findings는 미해결 수(Medium 0)이고, 발견·수용 Medium은 따로 남는다(수용 Medium을 발견 수에서 지우지 않음).
+  assert.deepEqual(prepared.confirmation.findings, { critical: 0, high: 0, medium: 0, low: 2, unknown: 1 });
+  assert.deepEqual(prepared.confirmation.found, { critical: 0, high: 1, medium: 3, low: 3 });
+  assert.deepEqual(prepared.confirmation.accepted, { critical: 0, high: 0, medium: 1, low: 0 });
+  assert.equal(prepared.confirmation.reviews.length, 6);
+  assert.deepEqual(prepared.confirmation.reviews.filter(review => review.current).map(review => review.kind).sort(), ['codex-cli', 'codex-native']);
+  assert.equal(prepared.confirmation.decisionsHash, sha256(readFileSync(s.decisionsPath(), 'utf8').replace(/\r\n?/g, '\n')));
+  // 기존 게이트는 추가 필드를 무시하고 findings만 검증한다. 관리자가 게시하면 통과한다.
+  assert.deepEqual(parseConfirmation(prepared.text), prepared.confirmation);
+  s.post(readFileSync(prepared.confirmationPath, 'utf8'));
+  assert.equal((await s.f.collect()).packet.gate.state, 'success');
+  // 원본 ledger·이전 HEAD ledger는 바뀌지 않았고, GitHub 쓰기·모델 재호출이 없다.
+  assert.equal(readFileSync(s.ledgerPath, 'utf8'), ledgerText);
+  assert.deepEqual(priorPaths.map(path => readFileSync(path, 'utf8')), priorTexts);
+  assert.deepEqual(writes(s.ghCalls), []); assert.equal(s.calls.reviews, 1); assert.equal(s.f.dispatches.length, 0);
+});
+
+test('외부 CLI Medium을 등록하고 처분하지 않으면 확인 문구를 만들지 않음', async t => {
+  const s = await setup(t);
+  await s.publish();
+  const draft = await s.draft('--external', s.externalRecord('cli', { findings: [cliFinding('F1', 'medium', '누락된 검증')] }));
+  assert.match(draft, /\| 미해결 \| 0 \| 0 \| 1 \| 0 \|/);
+  assert.equal(await s.attention('--confirm', s.post(draft)), 1); s.failure('review-dispositions-unresolved');
+});
+
+test('등록 뒤 --external을 생략해도 외부 리뷰가 근거 목록에 남고, 같은 내용 재등록은 바꾸는 것이 없음', async t => {
+  const s = await setup(t);
+  await s.publish();
+  const record = s.externalRecord('cli', { findings: [cliFinding('F1', 'low', '문구')] });
+  await s.draft('--external', record);
+  const first = s.cliOut.at(-1);
+  const before = s.snapshot();
+  await s.draft();
+  assert.equal(s.cliOut.at(-1).evidence.reviews, 2); assert.equal(s.cliOut.at(-1).evidence.evidenceListHash, first.evidence.evidenceListHash);
+  assert.equal(s.cliOut.at(-1).draftPath, first.draftPath); assert.deepEqual(s.snapshot(), before);
+  await s.draft('--external', record);
+  assert.equal(s.cliOut.at(-1).registered[0].state, 'already-registered'); assert.deepEqual(s.snapshot(), before);
+  // 원래 기록·원문 파일은 수정하지 않는다.
+  assert.equal(JSON.parse(readFileSync(record, 'utf8')).format, externalFormat);
+});
+
+test('등록한 외부 리뷰 사본·등록부·이전 native ledger가 삭제·변경되면 자료를 만들지 않음', async t => {
+  const variants = {
+    'copy deleted': s => unlinkSync(join(s.directory, readdirSync(s.directory).find(name => name.startsWith('photo-selector-review-external-')))),
+    'copy changed': s => {
+      const path = join(s.directory, readdirSync(s.directory).find(name => name.startsWith('photo-selector-review-external-')));
+      writeFileSync(path, readFileSync(path, 'utf8').replace('"severity":"medium"', '"severity":"low"'));
+    },
+    'registry deleted': s => unlinkSync(join(s.directory, registryFileName({ repository: 'owner/repo', number: 1 }))),
+    'registry changed': s => {
+      const path = join(s.directory, registryFileName({ repository: 'owner/repo', number: 1 }));
+      const registry = JSON.parse(readFileSync(path, 'utf8')); registry.entries = registry.entries.filter(entry => entry.type !== 'external');
+      writeFileSync(path, JSON.stringify(registry));
+    },
+    'prior native deleted': (s, prior) => unlinkSync(prior),
+  };
+  for (const [name, mutate] of Object.entries(variants)) {
+    await t.test(name, async t => {
+      const s = await setup(t);
+      await s.publish();
+      const prior = s.priorNative({ head: h1, report: 'No findings. [P2] Missing bound.' });
+      await s.draft('--external', s.externalRecord('cli', { findings: [cliFinding('F1', 'medium', '누락된 검증')] }));
+      mutate(s, prior);
+      const before = s.snapshot();
+      assert.equal(await s.attention(), 1);
+      s.failure('review-evidence-registry-broken');
+      assert.deepEqual(s.snapshot(), before);
+    });
+  }
+  // 원문 파일 변경은 등록 시점 사본으로 대조한다. 바뀐 원문을 다시 등록하면 다른 근거로 추가된다(기존 근거는 그대로 남음).
+  await t.test('raw changed after registration', async t => {
+    const s = await setup(t);
+    await s.publish();
+    const record = s.externalRecord('cli', { findings: [cliFinding('F1', 'medium', '누락된 검증')] });
+    await s.draft('--external', record);
+    writeFileSync(join(s.inputs, 'cli.md'), 'changed raw text\n');
+    // 바뀐 원문은 새 근거로 추가 등록되고, 기존 결정 파일은 근거 목록과 맞지 않아 새 템플릿을 옆에 만든다(기존 파일은 그대로).
+    const decisionsBefore = readFileSync(s.decisionsPath(), 'utf8');
+    assert.equal(await s.attention('--external', record), 1); s.failure('review-decisions-stale');
+    const { templatePath } = JSON.parse(s.cliErr.at(-1));
+    assert.equal(JSON.parse(readFileSync(templatePath, 'utf8')).decisions.filter(entry => entry.severity === 'medium').length, 2);
+    assert.equal(readFileSync(s.decisionsPath(), 'utf8'), decisionsBefore);
+  });
+});
+
+test('이전 HEAD native High·Medium은 현재 HEAD가 깨끗해도 처분 전에는 미해결이며, 수정됨은 현재 HEAD 검증 근거가 있어야 함', async t => {
+  const s = await setup(t);
+  await s.publish();
+  s.priorNative({ head: h1, report: 'Findings:\n- [P1] Export drops original bytes — src/lib/export.ts:10\n- [P2] Missing bound — src/lib/queue.ts:5' });
+  const draft = await s.draft();
+  assert.deepEqual(s.cliOut.at(-1).evidence.counts.open, { critical: 0, high: 1, medium: 1, low: 0 });
+  assert.match(draft, /Export drops original bytes — src\/lib\/export\.ts:10/);
+  assert.equal(await s.attention('--confirm', s.post(draft)), 1); s.failure('review-dispositions-unresolved');
+  // 수정됨: 검증 근거 없음·다른 HEAD 검증은 거부
+  s.decide(() => ({ disposition: 'fixed', verification: '', verifiedHead: s.target.head }));
+  assert.equal(await s.attention(), 1); s.failure('review-decisions-invalid');
+  assert.match(s.cliErr.at(-1), /fixed-needs-current-head-verification/);
+  s.decide(() => ({ disposition: 'fixed', verification: '회귀 테스트 추가', verifiedHead: h1 }));
+  assert.equal(await s.attention(), 1); assert.match(s.cliErr.at(-1), /fixed-needs-current-head-verification/);
+  // 처분 항목을 지우면(언급 없음) 해결로 보지 않는다.
+  const decisions = s.readDecisions(); decisions.decisions = decisions.decisions.slice(1);
+  writeFileSync(s.decisionsPath(), JSON.stringify(decisions));
+  assert.equal(await s.attention(), 1); assert.match(s.cliErr.at(-1), /missing-decision/);
+  // 관리자가 결정 파일을 지우면 다시 실행할 때 미해결 템플릿이 새로 만들어진다. 올바른 처분을 쓴다.
+  rmSync(s.decisionsPath()); await s.draft();
+  assert.equal(s.cliOut.at(-1).evidence.decisionsState, 'template-created');
+  s.decide(() => ({ disposition: 'fixed', verification: '현재 HEAD 회귀 테스트·원격 CI 통과', verifiedHead: s.target.head }));
+  const fixed = await s.draft();
+  assert.equal(await s.attention('--confirm', s.post(fixed)), 0, s.cliErr.at(-1));
+  assert.deepEqual(s.cliOut.at(-1).confirmation.fixed, { critical: 0, high: 1, medium: 1, low: 0 });
+  assert.deepEqual(s.cliOut.at(-1).confirmation.findings, { critical: 0, high: 0, medium: 0, low: 0, unknown: 1 });
+});
+
+test('현재 HEAD에서 제기된 지적은 수정됨으로 처분할 수 없고, 현재 HEAD native 차단 지적은 처분과 관계없이 거부', async t => {
+  await t.test('current-head external fixed', async t => {
+    const s = await setup(t);
+    await s.publish();
+    await s.draft('--external', s.externalRecord('cli', { findings: [cliFinding('F1', 'medium', '누락된 검증')] }));
+    s.decide(() => ({ disposition: 'fixed', verification: '수정함', verifiedHead: s.target.head }));
+    assert.equal(await s.attention(), 1); assert.match(s.cliErr.at(-1), /fixed-but-raised-at-current-head/);
+  });
+  await t.test('current-head native medium', async t => {
+    const s = await setup(t, { report: 'No findings. [P2] Missing bound.' });
+    await s.publish();
+    await s.draft();
+    s.decide(() => ({ disposition: 'false-positive', reason: '관리자 판단' }));
+    const draft = await s.draft();
+    assert.match(draft, /현재 HEAD native 리뷰의 critical\/high\/medium 지적/);
+    assert.equal(await s.attention('--confirm', s.post(draft)), 1); s.failure('review-attention-blocking-findings');
+  });
+});
+
+test('Critical·High 위험 수용과 통합으로 심각도를 낮추는 시도는 거부, Medium 수용은 사유·검증·열린 후속 Issue가 모두 필요', async t => {
+  const cases = [
+    ['critical accept', [cliFinding('F1', 'critical', 'A')], () => ({ disposition: 'accepted-risk', reason: 'r', verification: 'v', followUpIssue: 47 }), /accept-forbidden-severity/],
+    ['high accept', [cliFinding('F1', 'high', 'A')], () => ({ disposition: 'accepted-risk', reason: 'r', verification: 'v', followUpIssue: 47 }), /accept-forbidden-severity/],
+    ['high merged into accepted low', [cliFinding('F1', 'high', 'A'), cliFinding('F2', 'low', 'B')],
+      entry => entry.severity === 'high' ? { disposition: 'duplicate', duplicateOf: entry.finding.replace(':F1', ':F2'), reason: '같은 지적' } : { disposition: 'accepted-risk', reason: 'r', verification: 'v' }, /accept-forbidden-severity/],
+    ['medium merged into accepted low without issue', [cliFinding('F1', 'medium', 'A'), cliFinding('F2', 'low', 'B')],
+      entry => entry.severity === 'medium' ? { disposition: 'duplicate', duplicateOf: entry.finding.replace(':F1', ':F2'), reason: '같은 지적' } : { disposition: 'accepted-risk', reason: 'r', verification: 'v' }, /accepted-medium-needs-follow-up/],
+    ['duplicate without reason', [cliFinding('F1', 'medium', 'A'), cliFinding('F2', 'medium', 'B')],
+      entry => entry.finding.endsWith(':F1') ? { disposition: 'duplicate', duplicateOf: entry.finding.replace(':F1', ':F2') } : { disposition: 'false-positive', reason: 'r' }, /duplicate-needs-reason/],
+    ['medium accept without verification', [cliFinding('F1', 'medium', 'A')], () => ({ disposition: 'accepted-risk', reason: 'r', verification: '', followUpIssue: 47 }), /accepted-needs-reason-and-verification/],
+    ['medium accept without issue', [cliFinding('F1', 'medium', 'A')], () => ({ disposition: 'accepted-risk', reason: 'r', verification: 'v' }), /accepted-medium-needs-follow-up/],
+    ['medium accept closed issue', [cliFinding('F1', 'medium', 'A')], () => ({ disposition: 'accepted-risk', reason: 'r', verification: 'v', followUpIssue: 48 }), /follow-up-issue-not-open:#48/],
+    ['medium accept PR as issue', [cliFinding('F1', 'medium', 'A')], () => ({ disposition: 'accepted-risk', reason: 'r', verification: 'v', followUpIssue: 49 }), /follow-up-issue-not-open:#49/],
+    ['medium accept missing issue', [cliFinding('F1', 'medium', 'A')], () => ({ disposition: 'accepted-risk', reason: 'r', verification: 'v', followUpIssue: 999 }), /follow-up-issue-not-open:#999/],
+    ['false positive without reason', [cliFinding('F1', 'medium', 'A')], () => ({ disposition: 'false-positive', reason: ' ' }), /false-positive-needs-reason/],
+    ['severity edited down', [cliFinding('F1', 'high', 'A')], () => ({ severity: 'low', disposition: 'accepted-risk', reason: 'r', verification: 'v' }), /severity-mismatch/],
+    ['unknown disposition', [cliFinding('F1', 'medium', 'A')], () => ({ disposition: 'resolved' }), /"rule": "disposition"/],
+  ];
+  for (const [name, findings, edit, pattern] of cases) {
+    await t.test(name, async t => {
+      const s = await setup(t);
+      await s.publish();
+      await s.draft('--external', s.externalRecord('cli', { findings }));
+      const decisionsBefore = readFileSync(s.decisionsPath(), 'utf8');
+      s.decide(edit);
+      const edited = readFileSync(s.decisionsPath(), 'utf8');
+      assert.notEqual(edited, decisionsBefore);
+      const before = s.snapshot();
+      assert.equal(await s.attention(), 1);
+      s.failure('review-decisions-invalid'); assert.match(s.cliErr.at(-1), pattern);
+      // 도구는 결정 파일을 고치거나 다른 자료를 만들지 않는다.
+      assert.deepEqual(s.snapshot(), before);
+    });
+  }
+  await t.test('medium accept with open issue passes and keeps found count', async t => {
+    const s = await setup(t);
+    await s.publish();
+    await s.draft('--external', s.externalRecord('cli', { findings: [cliFinding('F1', 'medium', 'A')] }));
+    s.decide(() => ({ disposition: 'accepted-risk', reason: '영향 제한', verification: '원격 CI 성공', followUpIssue: 47 }));
+    const draft = await s.draft();
+    assert.equal(await s.attention('--confirm', s.post(draft)), 0, s.cliErr.at(-1));
+    assert.deepEqual(s.cliOut.at(-1).confirmation.found, { ...zero, medium: 1 });
+    assert.deepEqual(s.cliOut.at(-1).confirmation.accepted, { ...zero, medium: 1 });
+    assert.equal(s.cliOut.at(-1).confirmation.findings.medium, 0);
+  });
+});
+
+test('다른 PR·다른 base의 리뷰를 섞지 않고, 현재 HEAD와 이전 HEAD·base 리뷰를 구분', async t => {
+  const s = await setup(t);
+  await s.publish();
+  // 다른 PR의 native ledger는 근거 목록에 넣지 않는다.
+  s.priorNative({ head: h1, number: 2, report: 'No findings. [P0] Other PR.' });
+  // 다른 PR의 외부 리뷰는 등록하지 않는다.
+  assert.equal(await s.attention('--external', s.externalRecord('other-pr', { number: 2 })), 1); s.failure('review-evidence-target-mismatch');
+  // 이 checkout에 없는 커밋을 대상으로 한 기록도 등록하지 않는다.
+  assert.equal(await s.attention('--external', s.externalRecord('unknown-commit', { head: 'f'.repeat(40) })), 1); s.failure('review-evidence-target-mismatch');
+  // 같은 HEAD의 다른 base 리뷰는 현재 대상이 아닌 근거로 남긴다.
+  s.commits.add('a'.repeat(40));
+  await s.draft('--external', s.externalRecord('other-base', { base: 'a'.repeat(40), findings: [cliFinding('F1', 'low', 'A')] }));
+  const draft = readFileSync(s.cliOut.at(-1).draftPath, 'utf8');
+  assert.equal(s.cliOut.at(-1).evidence.reviews, 2);
+  assert.doesNotMatch(draft, /Other PR/);
+  assert.match(draft, /\| `aaaaaaa` \| `9a16be0` \| 아니오\(이전 HEAD·base\) \|/);
+  assert.match(draft, /\| `bbbbbbb` \| `9a16be0` \| 예 \|/);
+});
+
+test('보고서 게시 뒤 결정 파일·근거 목록이 바뀌면 그 보고서로 확인 문구를 만들지 않음', async t => {
+  await t.test('decisions changed after posting', async t => {
+    const s = await setup(t);
+    await s.publish();
+    await s.draft('--external', s.externalRecord('cli', { findings: [cliFinding('F1', 'low', 'A')] }));
+    const url = s.post(await s.draft());
+    s.decide(() => ({ disposition: 'false-positive', reason: '게시 뒤 변경' }));
+    assert.equal(await s.attention('--confirm', url), 1); s.failure('review-evidence-report-mismatch');
+  });
+  await t.test('evidence added after posting', async t => {
+    const s = await setup(t);
+    await s.publish();
+    const url = s.post(await s.draft());
+    // 확인 단계에서 --external은 받지 않는다. 초안 단계에서 새 근거를 등록하면 이전 보고서는 재사용할 수 없다.
+    assert.equal(await s.attention('--confirm', url, '--external', s.externalRecord('late')), 1);
+    await s.draft('--external', s.externalRecord('late', { findings: [] }));
+    assert.equal(await s.attention('--confirm', url), 1); s.failure('review-evidence-report-mismatch');
+  });
+  await t.test('evidence changed after decisions', async t => {
+    const s = await setup(t);
+    await s.publish();
+    await s.draft('--external', s.externalRecord('cli', { findings: [cliFinding('F1', 'low', 'A')] }));
+    const decisionsBefore = readFileSync(s.decisionsPath(), 'utf8');
+    assert.equal(await s.attention('--external', s.externalRecord('cli2', { findings: [cliFinding('F1', 'medium', 'B')] })), 1);
+    s.failure('review-decisions-stale');
+    assert.match(s.cliErr.at(-1), /templatePath/);
+    assert.equal(readFileSync(s.decisionsPath(), 'utf8'), decisionsBefore);
+  });
+  await t.test('old-format draft without evidence marker', async t => {
+    const s = await setup(t);
+    await s.publish();
+    const draft = await s.draft();
+    const old = draft.replace(/<!-- photo-selector-review-dispositions:v1 [^>]+ -->\n/, '');
+    assert.equal(await s.attention('--confirm', s.post(old)), 1); s.failure('review-evidence-report-mismatch');
+  });
+});
+
+test('native unknown·검사 실패·미실행 기록을 바꾸지 않고 표시하며, 구형 이전 ledger도 근거로 읽음', async t => {
+  const s = await setup(t);
+  await s.publish();
+  assert.ok(analyzeReviewText(pr28Report).reviewerChecks.some(item => item.status === 'failed'));
+  s.priorNative({ head: h1, report: pr28Report, parser: null });
+  const draft = await s.draft();
+  const review = s.cliOut.at(-1);
+  assert.equal(review.evidence.reviews, 2);
+  assert.match(draft, /\| `1111111` \| 아니오\(이전 HEAD·base\) \|[^\n]*\| [0-9]+ \| 실패 [^\n]+\|/);
+  assert.match(draft, /native unknown·검사 실패·미실행은 각 리뷰 기록의 원래 판정입니다/);
+  // 확인 문구의 unknown은 현재 HEAD native 기록의 원래 값이다.
+  assert.equal(await s.attention('--confirm', s.post(draft)), 0, s.cliErr.at(-1));
+  assert.equal(s.cliOut.at(-1).confirmation.findings.unknown, 1);
+});
+
+test('수집 직후(원문 미판정) ledger나 다른 실행의 등록부 lock이 있으면 자료를 만들지 않음', async t => {
+  await t.test('captured ledger', async t => {
+    const s = await setup(t);
+    await s.publish();
+    const prior = { ...s.target, head: h1 };
+    writeFileSync(join(s.directory, ledgerFileName(prior)), JSON.stringify({ state: 'captured', target: prior, session: 'session-1', startedAt: '2026-11-09T00:00:00Z', output: {} }));
+    assert.equal(await s.attention(), 1); s.failure('review-evidence-record-incomplete');
+  });
+  await t.test('registry lock', async t => {
+    const s = await setup(t);
+    await s.publish();
+    writeFileSync(join(s.directory, `${registryFileName({ repository: 'owner/repo', number: 1 })}.lock`), '');
+    assert.equal(await s.attention('--external', s.externalRecord('cli')), 1); s.failure('review-evidence-busy');
+  });
+  await t.test('repeated and concurrent drafts', async t => {
+    const s = await setup(t);
+    await s.publish();
+    s.priorNative({ head: h1, report: 'No findings. [P3] Typo.' });
+    const results = await Promise.all([s.attention(), s.attention(), s.attention()]);
+    assert.deepEqual(results, [0, 0, 0]);
+    assert.equal(new Set(s.cliOut.map(out => out.draftPath)).size, 1);
+    assert.equal(new Set(s.cliOut.map(out => out.evidence.evidenceListHash)).size, 1);
+    assert.equal(readdirSync(s.directory).filter(name => name.endsWith('.tmp') || name.endsWith('.lock')).length, 0);
+  });
+});
+
+test('비밀값·개인정보를 받거나 게시 자료에 남기지 않음', async t => {
+  const cases = {
+    'token in raw': { raw: `log ghp_${'A'.repeat(36)}\n` },
+    'api key in raw': { raw: `key sk-${'a'.repeat(30)}\n` },
+    'account id in raw': { raw: '{"account_id": "x"}\n' },
+    'email in record': { findings: [{ ...cliFinding('F1', 'low', 'A'), evidence: 'reported by someone@example.com' }] },
+    'home path in record': { findings: [{ ...cliFinding('F1', 'low', 'A'), location: `${home}\\work\\repo\\src\\a.ts:1` }] },
+    'users path in record': { scope: 'C:/Users/somebody/repo diff' },
+  };
+  for (const [name, extra] of Object.entries(cases)) {
+    await t.test(name, async t => {
+      const s = await setup(t);
+      await s.publish();
+      const before = s.snapshot();
+      assert.equal(await s.attention('--external', s.externalRecord('cli', extra)), 1);
+      s.failure('review-evidence-sensitive');
+      assert.ok(!s.cliErr.join('\n').includes('A'.repeat(36)) && !s.cliErr.join('\n').includes('someone@example.com'));
+      assert.deepEqual(s.snapshot(), before);
+    });
+  }
+  await t.test('native location paths are relative in the dispositions table', async t => {
+    const s = await setup(t);
+    await s.publish();
+    s.priorNative({ head: h1, report: `Findings:\n- [P3] Typo — ${repoRoot}\\src\\a.ts:1-2\n- [P3] Other — ${home}\\elsewhere\\b.ts:3` });
+    const draft = await s.draft();
+    const section = draft.slice(draft.indexOf('## 9.'), draft.indexOf('## 부록.'));
+    assert.match(section, /Typo — src\\a\.ts:1-2/); assert.match(section, /Other — ~\\elsewhere\\b\.ts:3/);
+    assert.ok(!section.includes(home));
+  });
+  assert.deepEqual(sensitiveKinds('plain text'), []);
+  assert.deepEqual(sensitiveKinds('/home/someone/x'), ['user-path']);
+});
+
+test('등록한 외부 리뷰가 있으면 봇 경로 확인 문구를 출력하지 않음(기존 자동 게시·영수증 기록은 그대로)', async t => {
+  const report = 'No actionable defects were found. Lint passed. Build and E2E were not run.';
+  const s = await setup(t, { report, log: cleanJobLog(report) });
+  await assert.rejects(s.publish(), /완료를 확인하지 못함/);
+  assert.equal(s.f.dispatches.length, 1);
+  const published = await s.f.publish(JSON.parse(readFileSync(s.ledgerPath, 'utf8')).result); s.f.finish(published);
+  // 외부 리뷰 등록은 관리자 초안 경로에서만 한다. 여기서는 다른 실행이 등록한 상태를 만든다.
+  const { registerExternalReview } = await import('./review-dispositions.mjs');
+  registerExternalReview({ recordPath: s.externalRecord('cli', { findings: [cliFinding('F1', 'medium', 'A')] }), target: s.target, implementedBy: 'claude',
+    gitDir: s.directory, files: nodeFiles, git: s.git, homeDir: home });
+  await assert.rejects(s.publish(), error => error.code === 'review-evidence-dispositions-required');
+  assert.ok(!s.outputs.some(item => item.state === 'published-awaiting-human'));
+  // 영수증 기록은 그대로 남는다(게시 사실은 바꾸지 않음).
+  assert.match(JSON.parse(readFileSync(s.ledgerPath, 'utf8')).publication.commentUrl, /issuecomment-/);
+  assert.throws(() => assertNoRegisteredExternalReviews({ gitDir: s.directory, pr: { repository: 'owner/repo', number: 1 }, files: nodeFiles }),
+    error => error.code === 'review-evidence-dispositions-required');
+  assert.doesNotThrow(() => assertNoRegisteredExternalReviews({ gitDir: s.directory, pr: { repository: 'owner/repo', number: 2 }, files: nodeFiles }));
+  // review:evidence --confirmation도 같은 확인을 거친다(주입한 확인 함수가 실패하면 출력 없음).
+  const out = []; const err = [];
+  const status = await runEvidenceCli({ argv: ['owner/repo', '1', '--confirmation'], gh: s.gh, out: text => out.push(text), err: text => err.push(text),
+    beforeConfirmation: async pr => assertNoRegisteredExternalReviews({ gitDir: s.directory, pr, files: nodeFiles }) });
+  assert.equal(status, 1); assert.deepEqual(out, []);
+});
+
+test('보관 폴더에 근거·결정·초안 사본과 체크섬을 남기고 원본은 바꾸지 않음', async t => {
+  const s = await setup(t);
+  await s.publish();
+  const archive = mkdtempSync(join(tmpdir(), 'review-dispositions-archive-'));
+  t.after(() => rmSync(archive, { recursive: true, force: true }));
+  assert.equal(await s.attention('--archive', join(archive, 'missing')), 1); s.failure('review-evidence-archive');
+  const before = s.snapshot();
+  await s.draft('--external', s.externalRecord('cli', { findings: [cliFinding('F1', 'low', 'A')] }), '--archive', archive);
+  const { directory, checksums } = s.cliOut.at(-1).archive;
+  const sums = readFileSync(checksums, 'utf8').trim().split('\n').map(line => line.split('  '));
+  assert.ok(sums.length >= 5);
+  for (const [hash, name] of sums) assert.equal(sha256(readFileSync(join(directory, name), 'utf8')), hash);
+  assert.ok(sums.some(([, name]) => name === ledgerFileName(s.target)) && sums.some(([, name]) => name.endsWith('.job-log.json')));
+  // 원본 ledger·job 로그 사본은 바뀌지 않는다(등록부는 외부 리뷰 등록으로 추가만 됨).
+  for (const [name, content] of Object.entries(before)) if (name.startsWith(ledgerFileName(s.target))) assert.equal(readFileSync(join(s.directory, name), 'utf8'), content);
+  // 다시 보관해도 기존 사본을 덮어쓰지 않는다.
+  await s.draft('--archive', archive);
+  assert.ok(s.cliOut.at(-1).archive.files.every(item => item.state === 'reused'));
+});
+
+test('기록의 HTML 주석·표 문자는 보고서에서 내용을 숨기지 못하고, BOM이 붙은 결정 파일도 같은 규칙으로 읽음', async t => {
+  const s = await setup(t);
+  await s.publish();
+  await s.draft('--external', s.externalRecord('cli', { findings: [cliFinding('F1', 'medium', 'Hidden <!-- photo-selector-review-dispositions:v1 x y --> | cell')] }));
+  const bom = `\uFEFF${readFileSync(s.decisionsPath(), 'utf8')}`;
+  writeFileSync(s.decisionsPath(), bom.replace('"disposition": "open"', '"disposition": "false-positive"').replace('"reason": ""', '"reason": "관리자 확인"'));
+  const draft = await s.draft();
+  const section = draft.slice(draft.indexOf('## 10.'));
+  assert.match(section, /Hidden &lt;!-- photo-selector-review-dispositions:v1 x y --> \\\| cell/);
+  assert.equal(draft.match(/<!-- photo-selector-review-dispositions:v1 /g).length, 1);
+  assert.equal(await s.attention('--confirm', s.post(draft)), 0, s.cliErr.at(-1));
+  assert.deepEqual(s.cliOut.at(-1).confirmation.falsePositive, { ...zero, medium: 1 });
+  assert.equal(s.cliOut.at(-1).confirmation.decisionsHash, sha256(bom.replace('"disposition": "open"', '"disposition": "false-positive"').replace('"reason": ""', '"reason": "관리자 확인"')));
+});
+
+test('결정 파일 검증 단위: 형식·중복 항목·알 수 없는 지적·연쇄 통합', () => {
+  const target = { repository: 'o/r', number: 1, base: 'b'.repeat(40), head: 'c'.repeat(40), fingerprint: 'd'.repeat(64), policySha: 'e'.repeat(40) };
+  const finding = (id, severity, reviewHead = 'a'.repeat(40)) => ({ id, severity, title: id, reviewHead });
+  const evidence = { findings: [finding('x:1', 'medium'), finding('x:2', 'medium'), finding('x:3', 'low')] };
+  const entry = (finding, severity, extra = {}) => ({ finding, severity, summary: '', disposition: 'open', reason: '', verification: '', verifiedHead: null, followUpIssue: null, duplicateOf: null, ...extra });
+  const wrap = decisions => ({ format: 'photo-selector-review-decisions:v1', target, evidenceListHash: 'h', note: '', decisions });
+  const rules = decisions => evaluateDecisions(wrap(decisions), evidence, target).violations.map(item => item.rule);
+  assert.deepEqual(rules([entry('x:1', 'medium'), entry('x:2', 'medium'), entry('x:3', 'low')]), []);
+  assert.ok(rules([entry('x:1', 'medium'), entry('x:1', 'medium'), entry('x:2', 'medium'), entry('x:3', 'low')]).includes('duplicate-entry'));
+  assert.ok(rules([entry('x:1', 'medium'), entry('x:2', 'medium'), entry('x:3', 'low'), entry('y:1', 'low')]).includes('unknown-finding'));
+  assert.ok(rules([entry('x:1', 'medium', { disposition: 'duplicate', duplicateOf: 'x:2', reason: 'r' }), entry('x:2', 'medium', { disposition: 'duplicate', duplicateOf: 'x:3', reason: 'r' }), entry('x:3', 'low')]).includes('duplicate-chain'));
+  assert.ok(rules([entry('x:1', 'medium', { disposition: 'duplicate', duplicateOf: 'x:1', reason: 'r' }), entry('x:2', 'medium'), entry('x:3', 'low')]).includes('duplicate-target'));
+  assert.ok(rules([entry('x:1', 'medium', { followUpIssue: 1 }), entry('x:2', 'medium'), entry('x:3', 'low')]).includes('follow-up-only-for-accepted'));
+  assert.deepEqual(evaluateDecisions({ ...wrap([]), extra: 1 }, evidence, target).violations, [{ finding: null, rule: 'format' }]);
+  // 통합 지적의 심각도는 가장 높은 지적을 따른다.
+  const merged = evaluateDecisions(wrap([entry('x:1', 'medium', { disposition: 'duplicate', duplicateOf: 'x:3', reason: 'r' }), entry('x:2', 'medium'), entry('x:3', 'low')]), evidence, target);
+  assert.deepEqual(merged.counts.open, { critical: 0, high: 0, medium: 2, low: 0 });
+  assert.deepEqual(merged.counts.found, { critical: 0, high: 0, medium: 2, low: 1 });
+});
+
+test('새 실패 코드 안내는 고정 문구이며 원시 오류를 출력하지 않음', () => {
+  for (const code of ['review-evidence-busy', 'review-evidence-external-invalid', 'review-evidence-target-mismatch', 'review-evidence-sensitive', 'review-evidence-registry-broken',
+    'review-evidence-record-invalid', 'review-evidence-record-incomplete', 'review-evidence-report-mismatch', 'review-evidence-archive', 'review-decisions-invalid',
+    'review-decisions-stale', 'review-dispositions-unresolved']) {
+    const text = attentionFailureMessage({ code, message: 'private detail' });
+    assert.doesNotMatch(text, /private detail/); assert.doesNotMatch(text, /관리자 검토 자료 준비 중단/);
+  }
+});
