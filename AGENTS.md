@@ -154,7 +154,7 @@
 - Test: `npm run test` (단위), `npm run test:e2e` (E2E, 빌드 결과물 대상)
 - Build: `npm run build`
 - 리뷰 게이트 테스트: `npm run test:gate`
-- 차단된 독립 리뷰의 관리자 검토 자료: `npm run review:attention -- owner/repo PR번호 [--confirm <관리자 보고서 댓글 URL>]` (GitHub에 쓰지 않음)
+- 차단된 독립 리뷰의 관리자 검토 자료: `npm run review:attention -- owner/repo PR번호 [--external <외부 리뷰 기록.json>]... [--confirm <관리자 보고서 댓글 URL>] [--archive <보관 폴더>]` (GitHub에 쓰지 않음. 이전 HEAD·등록한 외부 리뷰의 지적 처분은 관리자가 결정 파일에 직접 작성, `docs/local-review-publishing.md`)
 - 전체 검증: `npm run verify` (Lint → Type Check → Test → Build → E2E → 리뷰 게이트 테스트)
 - CI: `.github/workflows/ci.yml`의 `verify` 작업이 모든 PR과 `main` push에서 Node 24.15.0으로 `npm ci` → Playwright 브라우저·시스템 의존성 설치 → `npm run verify`를 실행한다. 읽기 전용 토큰만 사용하고 시크릿을 쓰지 않는다.
 

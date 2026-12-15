@@ -228,8 +228,13 @@ test('관리자가 직접 게시한 초안으로 기존 게이트 형식의 /rev
   assert.equal(await s.attention('--confirm', url), 0);
   const prepared = s.cliOut.at(-1);
   assert.equal(prepared.state, 'awaiting-admin-post'); assert.equal(prepared.published, false); assert.equal(prepared.approved, false);
-  assert.deepEqual(prepared.confirmation, { fingerprint: s.target.fingerprint, decision: 'pass', reviewer: 'codex', reviewComplete: true,
+  // 기존 게이트 필드는 그대로이고, 리뷰 근거·처분 필드(게이트 미검증 로컬 기록)가 더해진다(Issue #41 PR-A).
+  const { found, accepted, fixed, falsePositive, reviews, evidenceListHash, decisionsHash, ...gateFields } = prepared.confirmation;
+  assert.deepEqual(gateFields, { fingerprint: s.target.fingerprint, decision: 'pass', reviewer: 'codex', reviewComplete: true,
     evidence: url, evidenceHash: reportHash(body), findings: { critical: 0, high: 0, medium: 0, low: 0, unknown: 1 } });
+  for (const counts of [found, accepted, fixed, falsePositive]) assert.deepEqual(counts, { critical: 0, high: 0, medium: 0, low: 0 });
+  assert.equal(decisionsHash, null); assert.match(evidenceListHash, /^[a-f0-9]{64}$/);
+  assert.deepEqual(reviews.map(review => [review.kind, review.head, review.current, review.findings]), [['codex-native', s.target.head, true, 0]]);
   assert.equal(readFileSync(prepared.confirmationPath, 'utf8'), `${prepared.text}\n`);
   assert.match(prepared.text, /^\/review-gate\n```json\n/);
   // 도구는 확인 댓글을 쓰지 않는다. 관리자가 게시하기 전 게이트는 실패 상태다.
@@ -294,9 +299,14 @@ test('차단 지적이 있는 초안은 통과 확인 대신 수정·재리뷰�
 });
 
 test('review:attention 인수는 게시·승인·병합·토큰 옵션을 받지 않고 오류 원문을 출력하지 않음', () => {
-  assert.deepEqual(parseAttentionArgs(['owner/repo', '1']), { repository: 'owner/repo', number: 1, confirm: null });
-  assert.deepEqual(parseAttentionArgs(['owner/repo', '1', '--confirm', '400']), { repository: 'owner/repo', number: 1, confirm: '400' });
-  for (const extra of [['--approve'], ['--post'], ['--merge'], ['--token', 'x'], ['--confirm'], ['--confirm', '--post'], ['--confirm', '1', '--post'], ['--session', 's']]) {
+  const base = { repository: 'owner/repo', number: 1, confirm: null, external: [], archive: null };
+  assert.deepEqual(parseAttentionArgs(['owner/repo', '1']), base);
+  assert.deepEqual(parseAttentionArgs(['owner/repo', '1', '--confirm', '400']), { ...base, confirm: '400' });
+  assert.deepEqual(parseAttentionArgs(['owner/repo', '1', '--external', 'a.json', '--external', 'b.json', '--archive', 'dir']), { ...base, external: ['a.json', 'b.json'], archive: 'dir' });
+  assert.deepEqual(parseAttentionArgs(['owner/repo', '1', '--confirm', '400', '--archive', 'dir']), { ...base, confirm: '400', archive: 'dir' });
+  // 확인 단계에서는 근거를 바꾸지 않는다(--external 거부). 옵션 중복·값 없는 옵션도 거부한다.
+  for (const extra of [['--approve'], ['--post'], ['--merge'], ['--token', 'x'], ['--confirm'], ['--confirm', '--post'], ['--confirm', '1', '--post'], ['--session', 's'],
+    ['--confirm', '1', '--external', 'a.json'], ['--external', 'a.json', '--confirm', '1'], ['--external'], ['--archive', 'a', '--archive', 'b'], ['--confirm', '1', '--confirm', '2']]) {
     assert.equal(parseAttentionArgs(['owner/repo', '1', ...extra]), null, extra.join(' '));
   }
   assert.equal(parseAttentionArgs(['owner', '1']), null); assert.equal(parseAttentionArgs(['owner/repo', '0']), null);
