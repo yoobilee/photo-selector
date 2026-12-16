@@ -22,7 +22,7 @@ npm run review:publish -- yoobilee/photo-selector <PR번호> --plugin-root <설�
 
    unknown이나 미해결 critical/high/medium이면 원문과 `review-needs-attention`을, 코드 지적은 없지만 리뷰어가 로컬 검사 실패를 보고했으면 `review-checks-need-attention`을 출력하고 게시하지 않는다. 지적 배지는 집계하되 나머지 문맥의 완전성을 증명할 수 없어 unknown도 함께 남긴다. 출력의 `codeFindings`는 판정에 쓰는 값(모든 기록과 현재 재해석의 항목별 최댓값)이다. 기록별 값은 `interpretation`에 따로 있고, `interpretation.current.unknownReasons`는 현재 parser가 unknown마다 원문의 어느 문장에서 해석이 멈췄는지 알려 준다. 최신 형식·현재 parser로 만든 원본 완료 기록만 자동 게시 대상이며, 구형·복구 기록은 `legacy-record`로 관리자 검토에 넘긴다(아래 "4차 재검증 지적 반영").
    원문이 게시 가능해도 새 게시 요청 전에 같은 job의 plugin 로그를 대조한다. 로그를 확보·대조하지 못했거나, 리뷰 완료 증거가 없거나, exit 0이 아닌 명령·완료 기록 없는 명령·실행 여부를 구분할 수 없는 줄이 있으면 `review-job-log-needs-attention`으로 게시하지 않는다(아래 "unknown 원인 진단과 job 실행 기록 대조").
-4. 기존 `review-evidence.yml`의 고정된 기본 브랜치에 등록 요청만 전달한다. 개인 GitHub 인증으로 PR 댓글을 쓰지 않는다. workflow는 PR 코드·모델·설치·테스트를 실행하지 않고 기본 브랜치 코드와 최소 `GITHUB_TOKEN` 권한으로 미인증 자료를 게시한다.
+4. 기존 `review-evidence.yml`의 고정된 기본 브랜치에 등록 요청만 전달한다. 요청 전에 결과 전체의 개인정보·인증값 형식을 로컬에서 검사하고, 걸리면 보내지 않는다(아래 "리뷰 원문의 개인정보 노출 차단"). 개인 GitHub 인증으로 PR 댓글을 쓰지 않는다. workflow는 PR 코드·모델·설치·테스트를 실행하지 않고 기본 브랜치 코드와 최소 `GITHUB_TOKEN` 권한으로 미인증 자료를 게시한다.
 5. workflow가 댓글 ID·본문을 확인한 뒤 `review-evidence-v2-<댓글 ID>-<본문 SHA-256>` 이름의 artifact를 만든다. 내용은 댓글 링크·ID·해시뿐이다. API가 artifact를 원본 run에 연결한 metadata가 게시 경로의 영수증이다. ZIP을 게이트에서 실행/추출하지 않는다.
 6. 성공한 실행과 댓글을 다시 검증해 stdout JSON에 댓글 링크·해시·관리자가 직접 작성할 `/review-gate`를 출력한다. 보고서를 수동 게시할 필요가 없다. 확인 내용만 다시 조회하려면:
 
@@ -52,7 +52,7 @@ PR #28의 Codex native 리뷰는 코드 지적이 0건이었지만 리뷰어 읽
 - 원문을 처음부터 끝까지 문장 단위로 해석한다. 첫 문장은 관찰한 지적 없음 선언(영어 3종과 Issue #41에서 추가한 "No actionable defects/regressions were identified …" 문형, PR #28 한국어 1종)이어야 한다. 이어지는 문장은 "검사 목록 + 통과/실패/미실행/건너뜀" 문형만 받는다. 검사 이름은 정해진 어휘(Lint, TypeScript, Build, E2E, 단위·선명도 테스트 등), 숫자, 코드 식별자(`privacyGuard`, `` `npm run test:gate` `` 등)로 제한한다. 해석하지 못한 문장이 하나라도 있으면 unknown이다.
 - 실패 원인은 리뷰어가 샌드박스·환경 권한 제한을 명시한 좁은 문형만 `cause: { kind: 'environment-claimed', text }`로 기록한다. 이 값은 리뷰어의 주장이며 확인된 사실이 아니다. 원인을 밝히지 않은 실패는 코드 결함일 수 있으므로 unknown을 하나 더한다. 다른 원인(assertion error 등)이나 추정 표현은 문법 밖이라 unknown이다.
 - 실패는 어떤 경우에도 통과로 바꾸지 않는다. 원격 CI 성공은 `checks`에 따로 남기며, 리뷰어 로컬 검사가 성공했다는 근거로 쓰지 않는다.
-- 리뷰어가 로컬 검사 실패를 보고하면 코드 지적이 0건이어도 자동 게시하지 않는다(`review-checks-need-attention`, 종료 코드 2). 출력에는 `codeFindings`, `reviewerCheckFailures`, 전체 `reviewerChecks`, 원격 `remoteChecks`, 원문 전체가 함께 나온다. 관리자는 함께 생성되는 관리자 검토 초안(아래 "자동 게시 차단 시 관리자 검토 자료")으로 원문과 plugin job 기록을 확인한 뒤 판단한다.
+- 리뷰어가 로컬 검사 실패를 보고하면 코드 지적이 0건이어도 자동 게시하지 않는다(`review-checks-need-attention`, 종료 코드 2). 출력에는 `codeFindings`, `reviewerCheckFailures`, 전체 `reviewerChecks`, 원격 `remoteChecks`, 원문 전체가 함께 나온다(화면 출력은 경로·이메일·인증값 형식을 가린 값이며 원문은 ledger에 그대로 있다. Issue #49). 관리자는 함께 생성되는 관리자 검토 초안(아래 "자동 게시 차단 시 관리자 검토 자료")으로 원문과 plugin job 기록을 확인한 뒤 판단한다.
 - 통과·건너뜀·미실행만 보고한 원문은 지금처럼 게시할 수 있다. 미실행 항목은 게시된 JSON의 `reviewerChecks`에 그대로 남는다.
 - 서버는 같은 parser로 원문을 다시 해석한다. 제출한 `reviewerChecks`가 해석 결과와 하나라도 다르면(실패 삭제·통과 변조·원인 변경·항목 추가) 거부하고, 지적 수를 원문보다 줄인 제출도 계속 거부한다.
 - 봇 보고서에 리뷰어 로컬 검사 실패가 있으면 `review:prepare --confirmation`과 게이트가 그 보고서를 관리자 확인 근거로 쓰지 않는다. 수동 dispatch로 기록된 경우도 같다.
@@ -84,10 +84,10 @@ PR #34에서 native Codex 리뷰는 완료됐고 ledger도 `completed`였지만,
    - 초안은 `<ledger>.attention-<내용 hash 12자리>.md`에 쓴다. 같은 내용이면 같은 파일을 재사용하고 기존 파일을 덮어쓰지 않는다. 초안 생성이 실패해도 차단 결과는 그대로이며 `adminDraft.state: failed`로 알린다.
 2. 초안은 게이트가 읽는 관리자 보고서 형식(`# 독립 리뷰 보고서`, base/head SHA 포함)을 따르고 출처별로 절을 나눈다.
    - 검토 대상: 저장소·PR·구현자·위험도·base/head·fingerprint·정책 SHA·job/thread/turn·원문 SHA-256·ledger SHA-256
-   - 1 자동 게시 차단 사유, 2 코드 지적 집계(unknown 포함), 3 리뷰어가 원문에 보고한 로컬 검사(주장, 환경 원인은 "확인 안 됨"), 4 job 로그의 명령·exit 코드, 5 표준 검사(Lint·Type Check·단위·Build·E2E·게이트·verify)별 job 실행 기록과 "기록 없음/확인 불가", 6 원격 필수 CI, 7 불확실성, 8 관리자 판단(빈칸), 부록 원문 전체
-   - plugin은 이벤트 줄을 빈 줄 없이 쓰고, 리뷰어가 쓴 글(`Assistant message`·`Review output`·`Reasoning summary`·`Final output` 등)은 빈 줄과 제목 줄로 시작하는 블록으로 쓴다. 블록에는 끝 표시가 없어 이후 줄이 실제 이벤트인지 리뷰어 글인지 구분할 수 없다. 그래서 첫 블록 이후의 명령 형식 줄은 실행 기록으로 세지 않고 "확인 불가"로만 표시한다(PR #37 리뷰 지적). 명령 문자열의 사용자 홈 경로는 `~`로 바꾼다. 리뷰 원문은 대조를 위해 그대로 둔다.
+   - 1 자동 게시 차단 사유, 2 코드 지적 집계(unknown 포함), 3 리뷰어가 원문에 보고한 로컬 검사(주장, 환경 원인은 "확인 안 됨"), 4 job 로그의 명령·exit 코드, 5 표준 검사(Lint·Type Check·단위·Build·E2E·게이트·verify)별 job 실행 기록과 "기록 없음/확인 불가", 6 리뷰 완료 시점 ledger의 원격 CI 기록, 7 불확실성, 8 관리자 판단(판단 영역 marker 사이), 부록 원문의 게시용 비식별화 사본(Issue #49)
+   - plugin은 이벤트 줄을 빈 줄 없이 쓰고, 리뷰어가 쓴 글(`Assistant message`·`Review output`·`Reasoning summary`·`Final output` 등)은 빈 줄과 제목 줄로 시작하는 블록으로 쓴다. 블록에는 끝 표시가 없어 이후 줄이 실제 이벤트인지 리뷰어 글인지 구분할 수 없다. 그래서 첫 블록 이후의 명령 형식 줄은 실행 기록으로 세지 않고 "확인 불가"로만 표시한다(PR #37 리뷰 지적). 명령·리뷰어 글·원문은 게시용으로 같은 형식 규칙에 따라 비식별화한다(Issue #49 이전에는 명령의 이 기기 홈 경로만 바꾸고 원문은 그대로 실었다).
    - 표준 검사 표(5절)는 명령 전체가 그 검사의 직접 실행일 때만 센다(`npm run lint`, `npm run test -- …`, 셸 감싸기 한 겹 허용). 검색 명령(`Select-String … 'npm run lint'`), 파이프·연결·리디렉션, 잘린 명령은 세지 않고 4절 전체 명령 표에만 남긴다(PR #37 리뷰 지적).
-   - 표 칸의 `|`는 `\|`로 바꿔 결과 칸이 밀리지 않게 한다. 명령 목록은 종류별로 80건까지 보여 주고, 초안이 60,000자(GitHub 댓글 상한 65,536자보다 작게)를 넘으면 명령 목록을 생략한다. 원문·대상·marker는 항상 유지하며, 그래도 넘으면 초안을 만들지 않고 실패로 알린다.
+   - 표 칸의 `|`는 `\|`로 바꿔 결과 칸이 밀리지 않게 한다. 명령 목록은 종류별로 80건까지 보여 주고, 초안이 60,000자(GitHub 댓글 상한 65,536자보다 작게)를 넘으면 명령 목록을 생략한다. 원문 사본·대상·marker는 항상 유지하며, 그래도 넘으면 초안을 만들지 않고 실패로 알린다.
    - 초안에는 `/review-gate`·`/merge-approve` 명령 줄이 없고, 통과 판단을 미리 채우지 않는다.
 3. 세션이 끝난 뒤에도 같은 checkout에서 초안을 다시 만들 수 있다. 세션 ID·plugin 호출이 필요 없고, job 로그 사본이 없으면 "확인 불가"로 남긴다.
 
@@ -97,7 +97,7 @@ npm run review:attention -- yoobilee/photo-selector <PR번호>
 
 ### 관리자 판단 이후
 
-1. 관리자가 초안을 열어 원문·기록을 확인하고 "8. 관리자 판단"을 작성한 뒤 **본인 계정으로 직접 게시**한다(예: `gh pr comment <PR번호> --repo yoobilee/photo-selector --body-file "<초안 경로>"`). Agent는 이 명령을 대신 실행하지 않는다.
+1. 관리자가 초안을 열어 기록을 확인하고(원문은 로컬 ledger에 있다) "8. 관리자 판단"의 marker 사이만 작성한 뒤 **본인 계정으로 직접 게시**한다. 게시 후에는 댓글을 수정하지 않는다(수정하면 새 댓글로 다시 게시)(예: `gh pr comment <PR번호> --repo yoobilee/photo-selector --body-file "<초안 경로>"`). Agent는 이 명령을 대신 실행하지 않는다.
 2. 게시한 댓글로 확인 문구를 준비한다. 이 명령은 GitHub에 쓰지 않는다.
 
 ```text
@@ -109,7 +109,9 @@ npm run review:attention -- yoobilee/photo-selector <PR번호> --confirm <게시
 `--confirm`은 다음을 모두 만족할 때만 문구를 만든다. 하나라도 어긋나면 고정 안내만 출력하고 파일을 쓰지 않는다.
 
 - 이 PR의 댓글이고, 작성자가 admin/maintain 권한의 사용자(`User`)다. 봇·쓰기 권한 사용자의 댓글은 거부한다.
-- 본문이 보고서 제목으로 시작하고 현재 head/base SHA, 현재 ledger·원문·job에서 계산한 초안 marker, 리뷰 원문 전체를 포함한다. 다른 대상·이전 head·다른 결과의 초안은 거부한다.
+- 게시 후 수정되지 않은 댓글이다(`created_at`과 `updated_at`이 같음).
+- 현재 ledger·job 로그 사본·PR 설명으로 게시용 초안을 다시 만들어, 관리자 판단 영역 밖(marker·대상 SHA·지적·검사·job 기록·원문 사본과 그 hash)이 정확히 같다(줄 끝 공백만 무시). 로컬에 저장된 초안 파일은 믿지 않는다. 다른 대상·이전 head·다른 결과·이전 형식(v1)의 초안은 거부한다. 자세한 규칙은 아래 "리뷰 원문의 개인정보 노출 차단".
+- 관리자 판단 영역이 규칙에 맞고, 판단 영역을 포함한 게시본 전체에 개인정보·인증값 형식이 없다.
 - 같은 대상의 봇 보고서가 없고, 변경 요청 리뷰와 critical/high/medium 지적이 없다. unknown은 줄이지 않고 그대로 넣는다.
 - 현재 HEAD의 필수 CI가 성공했고 workflow 출처가 맞다(`verifyEvidenceCi`).
 - 만든 확인 내용이 기존 게이트 판정 함수(`decide`)에서 통과 조건을 만족한다.
@@ -124,6 +126,50 @@ npm run review:attention -- yoobilee/photo-selector <PR번호> --confirm <게시
 - ledger·job 로그·초안은 로컬 미인증 자료다. 관리자가 원문과 실행 기록을 직접 확인해야 한다.
 - CI workflow 자체를 바꾸는 PR은 `verifyEvidenceCi`가 출처를 확정하지 못해 `--confirm`이 거부한다. 이때는 초안을 참고해 기존 수동 절차로 `/review-gate`를 작성한다.
 - 초안 marker는 현재 판정 기록에서 계산한다. 판정 기록이 바뀌면 marker가 달라지므로 초안을 다시 만들어 게시한다. `--recover`로 복구 기록을 새로 만드는 경로는 4차에서 없앴다.
+
+## 리뷰 원문의 개인정보 노출 차단 (Issue #49, 49-A)
+
+### 문제
+
+리뷰 원문에는 리뷰어가 본 파일의 절대 경로가 들어갈 수 있다(실제 로컬 ledger 21개 중 5개에 사용자 홈 경로). 기존 관리자 초안은 `--confirm`이 "원문 전체 포함"을 검사했기 때문에 원문을 그대로 부록에 실었다. 관리자가 초안을 그대로 게시하면 공개 저장소에 계정 이름이 남고, 경로를 가리면 `--confirm`이 거부해 비식별화와 확인이 충돌했다. 봇 게시 경로도 원문을 그대로 GitHub Actions로 보냈다. 실제 원격 게시 기록(PR #30~#48)에서는 노출이 확인되지 않았다.
+
+### 해결
+
+1. **비식별화 규칙**(`.github/scripts/review-privacy.mjs`, `photo-selector-redaction:v1`): 입력 글과 고정 규칙에만 의존한다. 실행 기기·OS·홈 경로와 무관하게 같은 결과다.
+   - 경로: Windows(`X:\Users\<계정>`, `Documents and Settings`, 슬래시·혼합 구분자·대소문자·공백 있는 계정·JSON 이스케이프·`\\?\` 접두·file URI·URL 인코딩), POSIX(`/home/<계정>`, `/Users/<계정>`, `/var/home/<계정>`, `/root`), WSL(`/mnt/<드라이브>/Users/<계정>`, `\\wsl$\…`·`\\wsl.localhost\…`·`//wsl.localhost/…`)는 계정 이름까지를 `~`로 바꾼다. 그 뒤의 상대 경로·줄 번호는 남긴다.
+   - 계정: `DESKTOP-…\<계정>`·`AzureAD\<계정>` 형식은 `<domain-account>`, 이메일은 `<email>`, `user_id: <숫자 포함 값>`·`org-…` 같은 계정 식별자는 `<account-id>`로 바꾼다.
+   - 인증값(GitHub·OpenAI·Google·npm·Slack·AWS 토큰, 개인 키, Bearer·Basic 인증, JWT, URL 안 비밀번호)은 바꾸지 않고 **차단**한다.
+   - 지적 심각도·위치·검사 결과·실패 상태는 바꾸지 않는다. 판정은 항상 비식별화 전 원문으로 한다.
+2. **관리자 초안(v2)**: 원문을 싣지 않는다. 부록은 게시용 비식별화 사본이며 원문 SHA-256, 게시용 사본 SHA-256, 규칙 버전, 종류별 치환 개수를 함께 쓴다. 리뷰어 환경 원인 주장·unknown 발췌·검사 이름·job 로그 명령 등 근거 영역 전체에 같은 규칙을 적용한다. 원문과 원문 hash는 로컬 ledger에만 그대로 있다.
+   - 6절 원격 CI는 초안 생성 시점의 현재 상태가 아니라 리뷰 완료 시점에 ledger에 남은 값이다. 그래서 초안은 ledger·job 로그 사본·PR 설명만으로 정해지고, 언제·어느 기기에서 만들어도 같다.
+   - 마지막에 게시본 전체를 검사한다. 인증값은 비식별화 전 글에서도 찾고, 게시본은 형식 규칙과 이 기기의 홈 경로·계정 이름·호스트 이름까지 찾는다. 걸리면 초안 파일을 만들지 않고 `adminDraft.state: privacy-blocked`(또는 `review:attention` 실패)로 종류별 개수만 알린다. 발견한 값은 출력하지 않는다.
+3. **`--confirm`의 무결성 확인**: 저장된 초안 파일을 믿지 않는다. 시점별로 고정된 값과 다시 확인하는 값을 나눈다.
+
+   | 값 | 고정 시점 | `--confirm`에서 |
+   |---|---|---|
+   | 원문·원문 hash·저장 판정·검사 기록·ledger의 원격 CI 기록 | 리뷰 완료(ledger) | 공통 로더가 ledger hash·원문 hash·계약을 검증하고 초안을 다시 만드는 데 쓴다 |
+   | job 로그 사본 | 사본 저장 | 로그 hash와 ledger의 job·원문을 대조하고 초안을 다시 만드는 데 쓴다 |
+   | PR 대상(base/head/fingerprint/정책)·PR 설명의 위험도·구현자 | 확인 시점 | 현재 값으로 다시 조회한다 |
+   | 현재 HEAD 필수 CI·게시자 권한·댓글 수정 여부·봇 보고서 유무 | 확인 시점 | 현재 상태로 다시 확인한다 |
+
+   - 다시 만든 초안과 게시된 댓글을 관리자 판단 영역(`<!-- photo-selector-admin-judgement:start -->`~`<!-- photo-selector-admin-judgement:end -->`) 밖에서 정확히 비교한다. 원문 hash만 같고 지적·검사·job 기록·원문 사본·근거 줄이 달라지면 거부한다.
+   - 판단 영역 규칙: marker는 각각 정확히 한 번(같은 이름의 변형 포함), 각자 한 줄, 시작이 먼저다. 영역 안에는 HTML 주석 구분자·HTML 태그·줄 첫머리 제목(`#`, setext `===`/`---`)·방향·영폭 제어 문자를 쓸 수 없고, 코드 블록은 닫아야 하며, 20,000자 이하다. 같은 줄 중간의 `#` 같은 일반 글은 허용한다.
+   - 게시 후 수정한 댓글은 거부한다. 확인 뒤의 수정은 지금처럼 게이트의 근거 digest가 막는다.
+   - `evidenceHash`는 게시된 본문에서 계산하고, proof v2·게이트 판정 함수는 바꾸지 않았다.
+4. **봇 게시 경로의 로컬 차단**: 형식 검사는 판정 단계에서 `privacy` 차단 사유로 추가되어(`review-privacy-needs-attention`, 종료 코드 2) 관리자 초안으로 넘어간다. parser의 지적·unknown·검사 실패 판정은 그대로 두고 따로 더한다. 판정을 통과한 결과도 dispatch 직전에 이 기기의 홈·계정·호스트 이름까지 다시 검사하고, 실제 요청 JSON(직렬화 바이트와 모든 문자열)은 `review-evidence-cli`가 임시 요청 파일·게시 기록(`publicationRequested`)·`gh workflow run` 전에 한 번 더 검사한다. 걸리면 GitHub로 0회 보내고 ledger는 그대로 둔다. `review:publish`와 `review:prepare --dispatch`가 모두 이 경로만 쓴다. 비식별화한 사본을 원문인 것처럼 보내지 않는다.
+
+### 호환성
+
+- 이전 형식(v1) 초안 파일은 지우거나 바꾸지 않는다. `--confirm`은 v1 초안을 `review-attention-draft-outdated`로 거부하고, 새 초안은 다른 파일 이름으로 만든다.
+- 결과 형식(v3)·parser 버전(v4)·서버 게시 모듈(`publicationModules`)·게이트·workflow는 바꾸지 않았다. 개인정보가 없는 정상 결과의 요청 형식과 게시 흐름은 같다.
+- 로컬 ledger 21개 재생(읽기 전용): `privacy` 차단 추가 5개(PR #30·#37·#48, 모두 이미 다른 사유로 차단), 다른 차단 사유·판정·자동 게시 여부 변화 0개, 파일 변경 0개.
+- 롤백: 이 변경을 revert하면 이전 초안 형식과 판정으로 돌아간다. 새로 생기는 로컬 파일은 v2 초안뿐이다.
+
+### 한계
+
+- 형식 규칙은 위에 적은 형태만 찾는다. 알 수 없는 형식의 개인정보(드라이브 루트 아래 사용자 폴더 이름, 사진 파일 이름의 사람 이름, 자유 서술 속 이름 등)를 모두 찾는다고 보장하지 않는다. 이 기기의 홈 경로·계정·호스트 이름 검사는 보조 수단이며, 4자 미만이거나 흔한 이름(`user`, `admin`, `runner` 등)은 낱말 검사에서 뺀다. 관리자는 게시 전 초안을 직접 확인한다.
+- 서버 측 보호는 아직 없다. 로컬 wrapper를 거치지 않은 요청(수동 `gh workflow run` 등)은 서버가 원문을 그대로 게시한다. 서버 검사와 게이트 연동은 후속(49-B)이다.
+- 관리자와 Agent가 같은 GitHub 인증을 공유하는 문제는 그대로다.
 
 ## unknown 원인 진단과 job 실행 기록 대조 (Issue #41)
 

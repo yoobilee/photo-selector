@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { homedir } from 'node:os';
+import { homedir, hostname as osHostname } from 'node:os';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createEvidenceGitHub } from './review-evidence-cli.mjs';
@@ -7,6 +7,7 @@ import { collectReviewPacket } from './review-evidence.mjs';
 import { attentionPaths, ledgerFileName, readAttentionLedger, loadJobLog, requireBlocked, buildAttentionDraft, writeNewOrSame, adminNextSteps,
   prepareAttentionConfirmation, nodeFiles, jobLogSummary, interpretationSummary } from './review-attention.mjs';
 import { sha256 } from './review-gate-core.mjs';
+import { localIdentifiers, maskDeep, privacySummary } from './review-privacy.mjs';
 
 export const attentionUsage = '사용법: npm run review:attention -- owner/repo PR번호 [--confirm <관리자가 게시한 보고서 댓글 URL 또는 ID>]';
 
@@ -28,7 +29,11 @@ export function attentionFailureMessage(error) {
     'review-attention-publication-requested': '이 결과는 이미 봇 게시를 요청했거나 게시 요청 기록이 불명확·손상됐습니다. 관리자 초안 대신 실제 Actions·봇 댓글·영수증과 ledger를 확인하세요.',
     'review-attention-not-blocked': '자동 게시가 차단되지 않은 결과입니다. 기존 npm run review:publish 흐름을 사용하세요.',
     'review-recovery-manual': '복구 기록을 사람이 먼저 확인해야 합니다. 원본 ledger·v2 복구 기록·v3 복구 기록의 연결(대상·세션·job·원문·hash·형식)이 맞지 않거나, 독립 리뷰 계약(역할·리뷰어·출처)과 다르거나, 원본·v2 복구 기록에 게시 요청 기록이 있거나 불명확합니다. 유효한 독립 리뷰로 쓰지 않으며 관리자 초안·확인 문구를 만들지 않습니다. 기존 파일은 수정하지 않았습니다.',
-    'review-attention-comment-invalid': '지정한 댓글이 이 PR의 관리자 검토 초안이 아니거나 marker·대상 SHA·리뷰 원문이 현재 ledger와 맞지 않습니다. 초안을 다시 만들고 원문·marker를 유지해 게시하세요.',
+    'review-attention-comment-invalid': '지정한 댓글이 이 PR의 관리자 검토 초안이 아니거나, 관리자 판단 영역 밖의 근거(marker·대상 SHA·지적·검사·job 기록·원문 사본)가 현재 ledger·job 로그로 다시 만든 초안과 다릅니다. 저장된 초안 파일은 근거로 쓰지 않습니다. 초안을 다시 만들고 판단 영역만 작성해 게시하세요.',
+    'review-attention-comment-edited': '지정한 댓글은 게시 후 수정됐습니다. 수정된 댓글로 확인 문구를 만들지 않습니다. 판단 영역을 고친 초안을 새 댓글로 게시하세요.',
+    'review-attention-draft-outdated': '이전 형식(v1) 초안입니다. 리뷰 원문을 그대로 포함할 수 있어 확인에 쓰지 않습니다. 기존 파일은 그대로 두고 npm run review:attention으로 새 형식 초안을 만들어 게시하세요.',
+    'review-attention-judgement-invalid': '관리자 판단 영역이 규칙에 맞지 않습니다. marker는 각각 한 번, 시작이 먼저, 각자 한 줄이어야 하고, 영역 안에는 제목·HTML·HTML 주석·제어 문자를 쓸 수 없으며 코드 블록은 닫아야 합니다.',
+    'review-attention-privacy': '게시 자료에서 개인정보·인증값 형식이 발견되어 게시 가능한 자료로 만들거나 확인하지 않았습니다. 원본 ledger는 그대로입니다. 발견한 값은 출력하지 않습니다. 인증값이면 원문을 게시하지 말고 사람이 먼저 확인하세요.',
     'review-attention-not-admin': '지정한 댓글은 관리자(admin/maintain) 사용자가 직접 게시한 것이 아닙니다. 봇·다른 사용자의 댓글로 확인 문구를 만들지 않습니다.',
     'review-attention-bot-report': '같은 대상의 봇 보고서가 이미 있습니다. 관리자 초안과 섞지 말고 기존 봇 보고서·영수증을 확인하세요.',
     'review-attention-blocking-findings': '미해결 critical/high/medium 지적 또는 변경 요청 리뷰가 있어 통과 확인 문구를 만들지 않습니다. 수정 후 새 HEAD를 리뷰하세요.',
@@ -37,11 +42,12 @@ export function attentionFailureMessage(error) {
     'review-attention-draft-too-large': '명령 목록을 생략해도 초안이 GitHub 댓글 상한에 맞지 않습니다. 원본 ledger는 그대로이며 수동 리뷰 보고 절차를 사용하세요.',
     'review-attention-file-conflict': '같은 이름의 다른 자료 파일이 있어 덮어쓰지 않았습니다. 파일을 확인하세요.',
   };
+  if (error?.privacy && Object.hasOwn(messages, error.code)) return `${messages[error.code]} (검출 종류: ${privacySummary(error.privacy)})`;
   return Object.hasOwn(messages, error?.code) ? messages[error.code]
     : '관리자 검토 자료 준비 중단. 대상·ledger·댓글·CI를 확인하세요. 게시·승인·모델 호출·자동 재시도는 하지 않습니다. 원시 오류는 출력하지 않습니다.';
 }
 
-export async function runAttentionCli({ argv, gh, git, files = nodeFiles, out = console.log, err = console.error, homeDir = homedir() }) {
+export async function runAttentionCli({ argv, gh, git, files = nodeFiles, out = console.log, err = console.error, homeDir = homedir(), hostname = osHostname() }) {
   const options = parseAttentionArgs(argv);
   if (!options) { err(attentionUsage); return 1; }
   try {
@@ -55,19 +61,22 @@ export async function runAttentionCli({ argv, gh, git, files = nodeFiles, out = 
     // 원문 해석과 저장한 job 로그 사본 기준으로 자동 게시가 차단된 결과만 다룬다. 확인 문구 준비도 같다.
     const jobLog = loadJobLog({ paths, result: ledger.result, files });
     const blockers = requireBlocked(ledger, jobLog);
+    // 이 기기의 홈·계정·호스트 이름은 최종 검사(차단)에만 쓴다. 게시용 비식별화 결과는 기기와 무관하다.
+    const local = localIdentifiers({ homeDir, hostname });
     if (options.confirm === null) {
       const draft = buildAttentionDraft({ target, risk: description.risk, implementedBy: description.meta['implemented-by'], result: ledger.result,
-        blockers, ledger, jobLog, remoteChecks: packet.checks, homeDir });
+        blockers, ledger, jobLog, local });
       const draftPath = paths.draft(draft.sha256);
       writeNewOrSame(files, draftPath, draft.body);
       // codeFindings·reviewerCheckFailures는 wrapper 출력·초안·확인 문구와 같은 유효 판정이다. 기록별 값은 interpretation에 따로 둔다.
+      // 리뷰어 글에서 나온 값(검사 이름·unknown 발췌·명령)은 화면 출력에서도 경로·이메일·인증값을 가린다.
       out(JSON.stringify({ state: 'admin-draft-ready', draftPath, draftSha256: draft.sha256, draftKey: draft.key, blockedState: draft.state,
-        blockers, codeFindings: ledger.interpretation.effectiveFindings, reviewerCheckFailures: ledger.interpretation.failedChecks,
-        interpretation: interpretationSummary(ledger.interpretation), jobLog: jobLogSummary(jobLog, homeDir),
+        blockers, codeFindings: ledger.interpretation.effectiveFindings, reviewerCheckFailures: maskDeep(ledger.interpretation.failedChecks),
+        interpretation: maskDeep(interpretationSummary(ledger.interpretation)), jobLog: jobLogSummary(jobLog, homeDir), redaction: draft.redaction,
         nextSteps: adminNextSteps({ target, draftPath }), published: false, approved: false }, null, 2));
       return 0;
     }
-    const prepared = await prepareAttentionConfirmation({ github, packet, state, ledger, commentRef: options.confirm });
+    const prepared = await prepareAttentionConfirmation({ github, packet, state, ledger, jobLog, blockers, commentRef: options.confirm, local });
     const content = `${prepared.text}\n`;
     const confirmationPath = paths.confirmation(sha256(content));
     writeNewOrSame(files, confirmationPath, content);
