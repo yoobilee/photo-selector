@@ -35,7 +35,8 @@ const personalCases = [
   // 계정 이름 뒤에 같은 줄 낱말이 이어지면 이름의 끝을 확정할 수 없다(Windows 이름은 공백을 포함할 수 있음). PR #50 리뷰 이후 이어지는 낱말까지 가린다.
   ['기본 이름 PC 계정(끝 불명확)', String.raw`run as DESKTOP-ABC1234\tester now`, 'run as <domain-account>', 'ambiguous-account'],
   ['Azure AD 계정(끝 불명확)', String.raw`AzureAD\JohnSmith signed in`, '<domain-account>', 'ambiguous-account'],
-  ['기본 이름 PC 계정', String.raw`run as DESKTOP-ABC1234\tester, now`, 'run as <domain-account>, now', 'domain-account'],
+  // 76f35d6 재검토 후속: 쉼표는 이름을 바꾼 Windows 폴더 이름에 쓸 수 있어(`John, Smith`) 이름의 끝으로 보지 않는다. 뒤 낱말까지 가린다.
+  ['기본 이름 PC 계정', String.raw`run as DESKTOP-ABC1234\tester, now`, 'run as <domain-account>', 'ambiguous-account'],
   ['Azure AD 계정', String.raw`AzureAD\JohnSmith: signed in`, '<domain-account>: signed in', 'domain-account'],
   ['이메일', 'contact tester@example.com today', 'contact <email> today', 'email'],
   ['GitHub noreply 이메일', 'by 1234+tester@users.noreply.github.com', 'by <email>', 'email'],
@@ -271,10 +272,14 @@ const accountCases = [
   ['작은따옴표 계정', String.raw`see C:\Users\O'Brien\a.ts and C:\Users\o'brien.`, String.raw`see ~\a.ts and ~.`, ['Brien', 'brien']],
   ['괄호 계정', String.raw`see C:\Users\john(2)\a.ts`, String.raw`see ~\a.ts`, ['john', '(2)']],
   ['공백과 괄호 계정', String.raw`see C:\Users\john (2)\a.ts`, String.raw`see ~\a.ts`, ['john', '(2)']],
-  ['짝 없는 괄호 계정', String.raw`see C:\Users\john(2`, 'see ~<account-withheld>', ['john', '(2']],
+  // 76f35d6 재검토 후속(기대값 변경 이유): 이름 글자를 열거하지 않고 폴더 이름 전체를 읽는다.
+  // - 짝 없는 괄호: 괄호도 이름의 일부로 읽어 `john(2` 전체가 한 낱말 계정이 된다(조각 없음, 표시만 `~`).
+  // - 쉼표·작은따옴표·백틱은 Windows 폴더 이름에 쓸 수 있어 이름의 끝으로 확정하지 않는다. 같은 줄 뒤 낱말까지 가린다(보수적 비식별화).
+  //   다음 경로의 드라이브는 여는 따옴표·백틱이 붙어도 앞 계정에 붙이지 않는다.
+  ['짝 없는 괄호 계정', String.raw`see C:\Users\john(2`, 'see ~', ['john', '(2']],
   ['한 낱말 계정 뒤 문장', String.raw`home C:\Users\tester and more`, 'home ~<account-withheld>', ['tester']],
-  ['한 낱말 계정 뒤 문장 부호', String.raw`home C:\Users\tester, then`, 'home ~, then', ['tester']],
-  ['따옴표·백틱으로 닫힌 경로', String.raw`'C:\Users\John Smith' and ` + '`C:\\Users\\tester` ok', "'~' and `~` ok", ['John', 'Smith', 'tester']],
+  ['한 낱말 계정 뒤 문장 부호', String.raw`home C:\Users\tester, then`, 'home ~<account-withheld>', ['tester']],
+  ['따옴표·백틱으로 닫힌 경로', String.raw`'C:\Users\John Smith' and ` + '`C:\\Users\\tester` ok', "'~<account-withheld> `~<account-withheld>", ['John', 'Smith', 'tester']],
   ['한 줄의 두 계정', String.raw`C:\Users\tester and C:\Users\other user`, '~<account-withheld> ~<account-withheld>', ['tester', 'other']],
   ['도메인 계정 두 개', String.raw`DESKTOP-ABC123\tester and DESKTOP-ABC123\John Smith rest`, '<domain-account> <domain-account>', ['tester', 'John', 'Smith']],
   ['WSL 마운트 공백 계정', 'see /mnt/c/Users/John Smith/a.ts and /mnt/c/Users/John Smith', 'see ~/a.ts and ~<account-withheld>', ['John', 'Smith']],
@@ -360,4 +365,162 @@ test('교차 검토: 긴 악성 입력에서도 비식별화·검사·표시 가
   const started = Date.now();
   for (const text of inputs) { redactForPosting(text); privacyFindings(text); maskForDisplay(text); }
   assert.ok(Date.now() - started < 10_000, `${Date.now() - started}ms`);
+});
+
+// ---- PR #50 재검토(76f35d6) Medium: 계정 폴더 이름 전체 비식별화 -----------------------------------------------------------------
+// 이름 글자를 열거하던 규칙은 열거에서 빠진 글자(연속 작은따옴표, + , ; = [ ] 등)에서 이름을 잘라 일부를 남겼고 최종 검사도 통과했다.
+// 모든 계정·경로는 가상 자료다.
+const accountFolderCases = [
+  ['연속 작은따옴표', String.raw`see C:\Users\O''Brien\repo\a.ts:3`, String.raw`see ~\repo\a.ts:3`, String.raw`C:\Users\O''Brien`],
+  ['연속 작은따옴표(슬래시)', "see C:/Users/O''Brien/repo/a.ts", 'see ~/repo/a.ts', "C:/Users/O''Brien"],
+  ['+', String.raw`see C:\Users\ab+Smith\repo`, String.raw`see ~\repo`, String.raw`C:\Users\ab+Smith`],
+  [',', String.raw`see C:\Users\ab,Smith\repo`, String.raw`see ~\repo`, String.raw`C:\Users\ab,Smith`],
+  [';', String.raw`see C:\Users\ab;Smith\repo`, String.raw`see ~\repo`, String.raw`C:\Users\ab;Smith`],
+  ['=', String.raw`see C:\Users\ab=Smith\repo`, String.raw`see ~\repo`, String.raw`C:\Users\ab=Smith`],
+  ['[ ]', String.raw`see C:\Users\ab[Smith]\repo`, String.raw`see ~\repo`, String.raw`C:\Users\ab[Smith]`],
+  ['공백과 특수문자', String.raw`see C:\Users\Mary-Jo O''Neil+Ext\repo`, String.raw`see ~\repo`, String.raw`C:\Users\Mary-Jo O''Neil+Ext`],
+  ['유니코드', 'see C:\\Users\\Zoë Åsa 김민수\\repo', 'see ~\\repo', 'C:\\Users\\Zoë Åsa 김민수'],
+  ['구분자 없는 끝', String.raw`home C:\Users\ab+Smith`, 'home ~', String.raw`C:\Users\ab+Smith`],
+  ['UNC', String.raw`see \\nas\share\Users\O''Brien\a.ts`, String.raw`see ~\a.ts`, String.raw`\\nas\share\Users\O''Brien`],
+  ['WSL 마운트', "see /mnt/c/Users/ab;Smith/a.ts", 'see ~/a.ts', 'C:\\Users\\ab;Smith'],
+  ['WSL UNC', String.raw`see \\wsl$\Ubuntu\mnt\c\Users\ab=Smith\a.ts`, String.raw`see ~\a.ts`, String.raw`C:\Users\ab=Smith`],
+  ['도메인 계정', String.raw`as DESKTOP-ABC1234\O''Brien+x\repo`, String.raw`as <domain-account>\repo`, String.raw`C:\Users\O''Brien+x`],
+  ['리뷰가 인용한 ~ 형식', "see ~''Brien/repo/a.ts", 'see ~/repo/a.ts', "/home/''Brien"],
+  ['POSIX 홈', 'see /home/ab+Smith/repo', 'see ~/repo', '/home/ab+Smith'],
+  // Linux 홈 폴더 이름에는 Windows에서 금지된 글자도 쓸 수 있다. 그 글자에서 이름을 끊지 않는다(끝의 닫는 따옴표만 남김).
+  ['POSIX 홈 Windows 금지 글자', 'see /home/ab*Smith|x?y/repo and "/home/Smithers" ok', 'see ~/repo and "~" ok', '/home/ab*Smith|x?y'],
+  ['~ 형식 Windows 금지 글자', 'see ~ab"Smith>x/repo', 'see ~/repo', '/home/ab"Smith>x'],
+  ['JSON 유니코드 이스케이프 이름 글자', String.raw`see C:\u005cUsers\u005cO\u0027\u0027Brien\u005crepo`, String.raw`see ~\u005crepo`, String.raw`C:\Users\O''Brien`],
+  ['URL 인코딩 이름 글자', 'see C%3A%5CUsers%5Cab%2BSmith%5Crepo', 'see ~%5Crepo', String.raw`C:\Users\ab+Smith`],
+  ['HTML 엔티티 이름 글자', 'see C&#58;&#92;Users&#92;O&#39;&#39;Brien&#92;repo', 'see ~&#92;repo', String.raw`C:\Users\O''Brien`],
+];
+
+test('PR #50 재검토 Medium: 계정 폴더 이름은 다음 구분자까지 전체를 가리고, 이 기기 홈을 줘도 최종 검사가 조각을 찾는다', async t => {
+  for (const [name, input, expected, home] of accountFolderCases) {
+    await t.test(name, () => {
+      const result = redactForPosting(input);
+      assert.equal(result.text, expected);
+      for (const fragment of ['Brien', 'Smith', 'Neil', 'Mary', 'Zoë', 'Åsa', '김민수']) assert.ok(!result.text.includes(fragment), `${name}: ${fragment}`);
+      assert.equal(redactForPosting(result.text).text, result.text, '멱등');
+      const local = localIdentifiers({ homeDir: home, hostname: null });
+      assert.deepEqual(privacyFindings(result.text, { local }), {}, '비식별화 뒤 최종 검사 통과');
+      assert.ok(privacyKinds(privacyFindings(input)).length > 0, '원문은 차단 대상');
+    });
+  }
+  await t.test('이전 규칙이 남기던 조각은 이 기기 홈 검사가 찾는다(보조 차단)', () => {
+    // 이름을 바꾼 폴더·작은따옴표 이름은 문장 부호에서 나눈 조각도 찾는다. 하이픈·마침표·밑줄로는 나누지 않는다(흔한 낱말 오탐 방지).
+    const local = localIdentifiers({ homeDir: String.raw`C:\Users\O''Brien+Smithers`, hostname: null });
+    assert.deepEqual(privacyFindings("left ~''Brien and ~+Smithers", { local }), { 'local-account': 2 });
+    const hyphen = localIdentifiers({ homeDir: '/home/code-reviewer', hostname: null });
+    assert.deepEqual(privacyFindings('the reviewer said', { local: hyphen }), {});
+    assert.deepEqual(privacyFindings('ran as code-reviewer', { local: hyphen }), { 'local-account': 1 });
+  });
+});
+
+test('PR #50 재검토: 계정이 아닌 경로·주소·근사값 표기는 가리지 않는다(과도한 비식별화 방지)', () => {
+  const kept = [
+    '.github/scripts/review-privacy.mjs:27-30 and src/home/x.ts and docs/Users/guide.md',
+    'git@github.com:owner/repo.git and ssh://git@github.com/owner/repo.git',
+    'https://github.com/owner/repo/blob/main/src/a.ts#L3',
+    '~/.codex/config.toml and ~\\AppData is the home itself',
+    'about ~200ms/frame and ~1.5x/2x faster',
+    String.raw`C:\Program Files\nodejs\node.exe and D:\repo\src\a.ts`,
+    String.raw`C:\Users\ alone and C:\Users\ ends`,
+  ];
+  for (const text of kept) {
+    assert.equal(redactForPosting(text).text, text, text);
+    assert.deepEqual(privacyFindings(text), {}, text);
+  }
+});
+
+// 고정 시드 조합 검사: 지원하는 경로 형식 × 이름 × 끝 표현 × 인코딩에서 계정 이름의 글자 조각이 하나도 남지 않아야 한다.
+// 이름에는 Windows 폴더 이름에 쓸 수 있는 문장 부호·공백·유니코드를 섞고(쓸 수 없는 : * ? " < > | 와 구분자는 제외),
+// 글자 조각은 주변 글과 겹치지 않도록 `Qx`로 시작한다.
+const seededRandom = seed => () => {
+  seed = (seed + 0x6D2B79F5) | 0;
+  let value = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  value = (value + Math.imul(value ^ (value >>> 7), 61 | value)) ^ value;
+  return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+};
+const fuzzPunctuation = ["'", "''", '+', ',', ';', '=', '[', ']', '(', ')', '&', '!', '#', '$', '%', '@', '^', '{', '}', '~', '-', '.', '_', '`'];
+const fuzzLetters = ['ab', 'Rk', 'zé', 'Øm', '김', 'Жд', 'nn'];
+function fuzzName(random, { spaces }) {
+  const pick = list => list[Math.floor(random() * list.length)];
+  const words = spaces ? 1 + Math.floor(random() * 4) : 1;
+  const parts = [];
+  for (let index = 0; index < words; index++) {
+    let word = random() < 0.3 ? pick(fuzzPunctuation.filter(item => item !== '~')) : '';
+    word += `Qx${pick(fuzzLetters)}${pick(fuzzLetters)}`;
+    for (let more = Math.floor(random() * 3); more > 0; more--) word += `${pick(fuzzPunctuation)}Qx${pick(fuzzLetters)}`;
+    if (random() < 0.3) word += pick(fuzzPunctuation.filter(item => item !== '.'));
+    parts.push(word);
+  }
+  return parts.join(random() < 0.8 ? ' ' : '  ');
+}
+// [형식, 앞부분(구분자 `\`·`/`는 인코딩 전 표기), 공백 이름 허용, 이 기기 홈으로 볼 경로]
+const fuzzFormats = [
+  ['드라이브 역슬래시', 'C:\\Users\\', true, name => `C:\\Users\\${name}`],
+  ['드라이브 슬래시', 'C:/Users/', true, name => `C:\\Users\\${name}`],
+  ['긴 경로 접두', '\\\\?\\C:\\Users\\', true, name => `C:\\Users\\${name}`],
+  ['file URI', 'file:///C:/Users/', true, name => `C:\\Users\\${name}`],
+  ['UNC 공유', '\\\\nas\\share\\Users\\', true, name => `C:\\Users\\${name}`],
+  ['WSL UNC 마운트', '\\\\wsl$\\Ubuntu\\mnt\\c\\Users\\', true, name => `C:\\Users\\${name}`],
+  ['WSL 마운트', '/mnt/c/Users/', true, name => `C:\\Users\\${name}`],
+  ['Git Bash', '/c/Users/', true, name => `C:\\Users\\${name}`],
+  ['macOS', '/Users/', true, name => `/Users/${name}`],
+  ['도메인 계정', 'DESKTOP-ABC1234\\', true, name => `C:\\Users\\${name}`],
+  ['POSIX 홈', '/home/', false, name => `/home/${name}`],
+];
+// 끝 표현: [이름, 경로 앞 글, 경로 뒤 글]. 경로 뒤 글에는 이름 조각과 겹치는 글자가 없다.
+const fuzzEndings = [
+  ['하위 경로', 'see ', '\\repo\\a.ts:12 next'], ['끝', 'see ', ''], ['문장 끝', 'see ', '. Next one'], ['쉼표 뒤 문장', 'see ', ', then more'],
+  ['코드 표기', 'see `', '` ok'], ['작은따옴표', "see '", "' ok"], ['큰따옴표', 'see "', '" ok'], ['굵게', 'see **', '** ok'],
+  ['링크', 'see [x](', ') ok'], ['줄바꿈', 'see ', '\nnext line'], ['다른 경로', 'see ', ' C:\\Program Files\\x'],
+];
+// 인코딩: 경로 전체(앞부분+이름+하위 경로)에 적용한다. 원문 리뷰는 이런 표기로 경로를 인용할 수 있다.
+const fuzzEncodings = [
+  ['원문', text => text],
+  ['JSON 이스케이프', text => JSON.stringify(text).slice(1, -1)],
+  ['JSON 유니코드 구분자', text => text.replace(/\\/g, '\\u005c').replace(/\//g, '\\u002f')],
+  ['JSON 유니코드 전체', text => text.replace(/[^A-Za-z0-9]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)],
+  ['URL 인코딩', text => encodeURIComponent(text)],
+  ['이중 URL 인코딩', text => encodeURIComponent(encodeURIComponent(text))],
+  ['HTML 엔티티 구분자', text => text.replace(/\\/g, '&#92;').replace(/\//g, '&#47;').replace(/:/g, '&#58;')],
+  ['전각 구분자', text => text.replace(/\\/g, '\uFF3C').replace(/\//g, '\uFF0F').replace(/:/g, '\uFF1A')],
+];
+const fuzzFragments = name => [...name.matchAll(/Qx[\p{L}\p{N}]*/gu)].map(([fragment]) => fragment);
+
+// 실패 기준은 보수적이다: 조각이 남거나, 최종 검사가 차단하거나(지원 형식은 차단 없이 비식별화돼야 함), 멱등이 아니거나, 원문을 못 찾으면 실패다.
+test('PR #50 재검토: 고정 시드 조합(형식 11×끝 11×인코딩 8×이름 3, 2,856건)에서 계정 이름 조각이 남지 않고 최종 검사도 통과한다', () => {
+  const random = seededRandom(20261217);
+  const failures = [];
+  let cases = 0;
+  for (const [formatName, prefix, spaces, homeOf] of fuzzFormats) {
+    for (const [endingName, before, after] of fuzzEndings) {
+      for (const [encodingName, encode] of fuzzEncodings) {
+        if (formatName === 'POSIX 홈' && /\\/.test(after)) continue;
+        for (let repeat = 0; repeat < 3; repeat++) {
+          const name = fuzzName(random, { spaces });
+          // 하위 경로의 구분자는 형식에 맞춘다(슬래시 형식은 `/repo/a.ts`).
+          const tail = /^(?:file|\/|C:\/)/.test(prefix) ? after.replace(/\\/g, '/') : after;
+          const path = `${prefix}${name}${tail.startsWith('\\') || tail.startsWith('/') ? tail.split(' ')[0] : ''}`;
+          const rest = tail.startsWith('\\') || tail.startsWith('/') ? tail.slice(tail.split(' ')[0].length) : tail;
+          const input = `${before}${encode(path)}${rest}`;
+          cases++;
+          const output = redactForPosting(input).text;
+          const left = fuzzFragments(name).filter(fragment => output.includes(fragment));
+          const local = localIdentifiers({ homeDir: homeOf(name), hostname: null });
+          const blocked = privacyKinds(privacyFindings(output, { local }));
+          const problems = [];
+          if (left.length) problems.push(`조각 ${left.length}개`);
+          if (blocked.length) problems.push(`최종 검사 ${blocked.join(',')}`);
+          if (redactForPosting(output).text !== output) problems.push('멱등 아님');
+          if (!privacyKinds(privacyFindings(input)).length) problems.push('원문 미검출');
+          if (problems.length) failures.push(`${formatName}/${endingName}/${encodingName}: ${problems.join(', ')} :: ${JSON.stringify(input).slice(0, 160)}`);
+        }
+      }
+    }
+  }
+  assert.equal(cases, 2_856, '조합 수');
+  assert.deepEqual(failures.slice(0, 20), [], `실패 ${failures.length}건`);
 });

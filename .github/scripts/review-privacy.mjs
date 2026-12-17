@@ -4,8 +4,9 @@
 //   쓰지 않으므로 어느 기기에서 다시 계산해도 같은 결과가 나온다(관리자 보고서 확인 단계가 원문에서 같은 사본을 다시 만든다).
 //   경로는 계정 이름까지를 `~`로 바꾸고 그 뒤의 위치(폴더·파일·줄 번호)는 남긴다. 이메일·계정 식별자는 자리 표시로 바꾼다.
 //   글 전체를 디코딩하지 않는다. 알려진 인코딩 표기(JSON 이스케이프·URL 인코딩·전각·HTML 엔티티)의 구분자를 직접 찾는다.
-// - 계정 이름의 끝을 확정할 수 없으면(공백 뒤 낱말이 이어지고 경로 구분자가 없음, 짝 없는 괄호) 이름 일부만 가리지 않고 같은 줄에
-//   이어지는 낱말까지 `~<account-withheld>`로 가린다(ambiguous-account). 문장 일부가 사라질 수 있지만 계정 이름 조각이 남지 않는다.
+// - 계정 이름은 글자를 열거하지 않고 다음 경로 구분자(또는 이름에 쓸 수 없는 글자)까지 폴더 이름 전체를 읽는다(accountExtent).
+//   끝을 확정할 수 없으면(공백 뒤 낱말이 이어지고 구분자가 없음) 이름 일부만 가리지 않고 같은 줄에 이어지는 낱말까지
+//   `~<account-withheld>`로 가린다(ambiguous-account). 문장 일부가 사라질 수 있지만 계정 이름 조각이 남지 않는다.
 // - 인증값·비밀값은 바꾸지 않는다. 발견되면 외부 전송을 막는다(privacyFindings → 차단). 원문에 인증값이 있다는 것 자체가 사람이 볼 사고다.
 // - privacyFindings: 게시 직전 최종 검사. 비식별화 규칙과 같은 형식 + 인증값 형식 + (선택) 이 기기의 홈 경로·계정·호스트 이름을 찾는다.
 //   원문 그대로의 글과, 알려진 인코딩(JSON \u 이스케이프·HTML 엔티티·URL 인코딩·유니코드 호환 문자)을 한 겹씩 최대 maxDecodeRounds번 푼
@@ -21,51 +22,109 @@ export const redactionRules = 'photo-selector-redaction:v2';
 const sep = String.raw`(?:\\\\|\\\/|\\u005[Cc]|\\u002[Ff]|\\|\/|%25(?:5[Cc]|2[Ff])|%5[Cc]|%2[Ff]|\uFF3C|\uFF0F|&#(?:92|47);|&#[xX](?:5[Cc]|2[Ff]);|&(?:bsol|sol);)`;
 const colon = String.raw`(?::|%253[Aa]|%3[Aa]|\\u003[Aa]|\uFF1A|&#58;|&#[xX]3[Aa];|&colon;)`;
 
-// 계정 이름 글자. Windows 사용자 이름에 쓸 수 없는 문자(" / \ [ ] : ; | = , + * ? < >)·공백·백틱과 위 구분자 표기에서 멈춘다.
-// 작은따옴표는 글자 사이에서만, 괄호는 짝이 맞고 안에 공백이 없을 때만, `&`는 HTML 엔티티가 아닐 때만, `%XX`는 구분자 표기가 아닐 때만
-// 계정 일부로 본다. 각 글자를 읽는 방법이 하나뿐이라 역추적이 늘어나지 않는다.
-const nameChar = String.raw`(?:%(?!5[Cc]|2[Ff]|3[Aa]|25(?:5[Cc]|2[Ff]|3[Aa]))[0-9A-Fa-f]{2}|&(?!#\d+;|#[xX][0-9A-Fa-f]+;|[A-Za-z]+;)|[^\s%&"'\x60\/\\\[\]:;|=,+*?<>()\uFF3C\uFF0F\uFF1A])`;
-const nameUnit = String.raw`(?:${nameChar}|'(?=${nameChar})|\((?:${nameChar}|'(?=${nameChar}))*\))`;
-// 낱말: 끝이 마침표가 아니고(Windows 폴더 이름은 마침표로 끝날 수 없음, 문장 끝 마침표는 남김), 바로 뒤에 이름 글자가 이어지지 않는다.
-const word = String.raw`(?:${nameUnit})+(?<!\.)(?=\.*(?!${nameUnit}))`;
+// ---- 계정 이름 경계(PR #50 재검토 지적 이후) ----------------------------------------------------------------------------
+// 계정 이름에 들어갈 수 있는 글자를 열거하지 않는다(열거에서 빠진 글자에서 이름이 잘려 일부가 남았다). 앞부분(`C:\Users\` 등)은
+// 정규식으로 찾고, 그 뒤의 계정 폴더 이름 전체를 아래 스캐너로 읽는다.
+// - 이름은 다음 경로 구분자(인코딩 표기 포함)까지 이어진다. 공백·줄바꿈 또는 Windows 폴더 이름에 쓸 수 없는 글자(제어 문자, : * ? " < > |,
+//   인코딩된 콜론)에서도 끝난다. POSIX 홈 이름에도 `:`는 쓸 수 없다(passwd 구분자).
+// - JSON 유니코드 이스케이프(`\u0027` 등, 구분자 `\u005c`·`\u002f` 제외)는 이름의 한 글자로 읽는다. `%XX`·HTML 엔티티도 이름 일부로 읽는다.
+// - Windows 이름에는 공백이 들어갈 수 있으므로, 같은 줄에서 공백 뒤 낱말이 이어지면 계속 읽는다(다른 경로의 드라이브·file URI·URL·
+//   도메인 계정 머리·`~`에서 멈춤). 이어 읽은 낱말 뒤에 경로 구분자나 이름에 쓸 수 없는 글자가 오면 거기까지가 계정이다. 그렇지 않으면
+//   이름의 끝을 알 수 없으므로 이어 읽은 낱말 전체를 `~<account-withheld>`로 가린다(ambiguous-account). 문장 일부가 사라질 수 있다.
+// - POSIX 홈(`/home/<이름>`, `~<이름>/`)은 공백 없는 한 덩어리이고, Windows에서 금지된 * ? " < > |도 이름으로 읽는다(`:`와 제어 문자에서 끝).
+// - 구분자가 바로 뒤따르지 않는 끝에서만, 끝의 닫는 문장 부호(` ' " ) ] } > . , ; : ! ? * _ |)를 이름 밖으로 남긴다(따옴표·코드 표기·문장 끝 보존).
+//   글자·숫자는 남기지 않으므로 이름이 이 부호로 끝나도 이름의 글자 조각은 남지 않는다.
+const sepAt = new RegExp(sep, 'y');
+const colonAt = new RegExp(colon, 'y');
+const escapedNameChar = /\\u(?!005[Cc]|002[Ff])[0-9A-Fa-f]{4}/y;
+const impossibleInName = /[\x00-\x1F\x7F:*?"<>|]/;
+// POSIX 홈(`/home/<이름>`, `~<이름>/`) 폴더 이름에는 `/`와 NUL 말고 다 쓸 수 있다(`:`는 passwd 구분자라 홈 경로에 없음).
+const impossibleInPosixName = /[\x00-\x1F\x7F:]/;
+const inlineSpace = /[^\S\r\n\u2028\u2029]/;
+const trailingCloser = /[`'")\]}>.,;:!?*_|]/;
 // 기본 이름 PC·Azure AD·Microsoft 계정의 도메인 머리.
-const domainName = String.raw`(?:(?:DESKTOP|LAPTOP|WIN|PC)-[A-Za-z0-9]{3,15}|AzureAD|MicrosoftAccount)`;
-// 다음 낱말의 시작: 글자·숫자·여는 괄호(짝이 맞는 `(2)` 같은 낱말) 또는 문장 부호가 아닌 비ASCII 글자이고, 다른 경로의 드라이브(`C:`)·file URI·도메인 계정 머리가 아니다
-// (뒤 계정의 머리를 앞 계정 이름에 붙여 가리면 뒤 계정 이름이 남는다).
-const nameStart = String.raw`(?=[A-Za-z0-9(]|[^\x00-\x7F\u2000-\u206F\u3000-\u303F\uFE30-\uFE6F\uFF00-\uFF65])(?![A-Za-z]${colon})(?!file${colon})(?!${domainName}(?![A-Za-z0-9]))`;
-// Windows 계정 이름(끝이 확정되는 경우만):
-// 1) 한 칸씩 띄운 여러 낱말 바로 뒤에 경로 구분자나 경로를 닫는 따옴표·백틱이 온다(`John Smith\repo`, `Anna Maria de Souza/x`,
-//    `'C:\Users\John Smith'`). 그 앞까지 전부 계정으로 본다.
-// 2) 낱말 하나 뒤에 같은 줄의 다음 낱말이나 짝 없는 괄호가 오지 않는다(문장 끝·문장 부호·따옴표·줄 끝·다른 경로).
-const account = String.raw`(?:${word}(?: ${nameStart}${word})*(?=${sep}|["'\x60])|${word}(?![ \t]+${nameStart}${nameUnit}|\())`;
-// 끝을 확정할 수 없는 계정 이름: 낱말 뒤에 공백과 다음 낱말 또는 짝 없는 괄호가 이어진다. 같은 줄에 이어지는 낱말까지 가린다.
-const ambiguousAccount = String.raw`${word}(?:[ \t]+${nameStart}${word}|\((?:${nameChar}|')*)+`;
+const domainName = String.raw`(?:(?:DESKTOP|LAPTOP|WIN|PC)(?:-|\\u002[Dd]|%(?:25)?2[Dd])[A-Za-z0-9]{3,15}|AzureAD|MicrosoftAccount)`;
+// 공백 뒤에서 계정 이름을 이어 읽지 않는 낱말: 다른 경로의 드라이브(`C:`)·file URI·URL·도메인 계정 머리·`~`(뒤 경로의 머리를 앞 계정에
+// 붙여 가리면 뒤 계정 이름이 남는다). 앞에 여는 따옴표·코드 표기·괄호·강조 표시가 붙어도 같다(`` `C:\Users\…` ``).
+const continuationStop = new RegExp(String.raw`[\x60'"(\[{*_]*(?:[A-Za-z]${colon}|file${colon}|[A-Za-z][A-Za-z0-9+.\-]*:\/\/|${domainName}(?![A-Za-z0-9])|~)`, 'iy');
+const matchLength = (pattern, text, at) => {
+  pattern.lastIndex = at;
+  const found = pattern.exec(text);
+  return found ? found[0].length : 0;
+};
+const isBoundary = (text, at, impossible) => at >= text.length || matchLength(sepAt, text, at) > 0 || matchLength(colonAt, text, at) > 0
+  || /\s/.test(text[at]) || impossible.test(text[at]);
+// 공백 없는 한 덩어리의 끝.
+function nameRunEnd(text, at, impossible = impossibleInName) {
+  let index = at;
+  while (index < text.length) {
+    const escaped = matchLength(escapedNameChar, text, index);
+    if (escaped) { index += escaped; continue; }
+    if (isBoundary(text, index, impossible)) break;
+    index++;
+  }
+  return index;
+}
+// 계정 폴더 이름의 범위. spaces: 공백 뒤 낱말을 이어 읽을지(Windows·macOS). posix: POSIX 홈 이름 규칙(공백 없음, Windows 금지 글자도 이름).
+// requireSeparator: 바로 뒤에 경로 구분자가 있어야 계정으로 본다(`~계정/…`). 계정이 없으면 null.
+function accountExtent(text, at, { spaces = true, posix = false, requireSeparator = false, requireLetter = false } = {}) {
+  const impossible = posix ? impossibleInPosixName : impossibleInName;
+  let end = nameRunEnd(text, at, impossible);
+  if (end === at) return null;
+  let words = 1;
+  while (spaces) {
+    let gap = end;
+    while (gap < text.length && inlineSpace.test(text[gap])) gap++;
+    if (gap === end || gap >= text.length || matchLength(continuationStop, text, gap)) break;
+    const next = nameRunEnd(text, gap, impossible);
+    if (next === gap) break;
+    end = next;
+    words++;
+  }
+  const atSeparator = matchLength(sepAt, text, end) > 0;
+  if (requireSeparator && (!atSeparator || words > 1)) return null;
+  // 이름에 쓸 수 없는 글자(공백·줄바꿈 제외)에서 끝났으면 이름의 끝이 확정된다. 줄바꿈은 줄 안의 경계를 알려 주지 않는다.
+  const closed = !atSeparator && end < text.length && !/\s/.test(text[end])
+    && (impossible.test(text[end]) || matchLength(colonAt, text, end) > 0);
+  let cut = end;
+  if (!atSeparator) while (cut > at && trailingCloser.test(text[cut - 1])) cut--;
+  if (cut === at) return null;
+  const name = text.slice(at, cut);
+  if (requireLetter && (/^\d/.test(name) || !/\p{L}/u.test(name))) return null;
+  return { end: cut, ambiguous: words > 1 && !atSeparator && !closed };
+}
 
 const usersRoot = '(?:Users|Documents and Settings)';
 // file URI(file:///C:/…, file://localhost/…)와 Windows 긴 경로 접두(\\?\, \\.\, JSON 이스케이프 포함).
-const fileUri = String.raw`(?:file:(?:\/\/[^\/\s]*)?\/*)`;
-const longPrefix = String.raw`(?:(?:\\\\\\\\|\\\\)[?.](?:\\\\|\\))`;
+// 앞부분 표기도 구분자·콜론과 같은 인코딩(JSON \u·URL·이중 URL·전각·HTML 엔티티)을 받는다(76f35d6 재검토 후속 조합 검사).
+// UNC 시작은 같은 구분자 두 개다(`\\`, `//`, `%5C%5C`, `\u005c\u005c` …).
+const twoSeparators = String.raw`(?:\\\\\\\\|\\\\|\/\/|(?:\\u005[Cc]){2}|(?:\\u002[Ff]){2}|(?:%(?:25)?5[Cc]){2}|(?:%(?:25)?2[Ff]){2}|\uFF3C{2}|\uFF0F{2}`
+  + String.raw`|(?:&#92;|&#[xX]5[Cc];|&bsol;){2}|(?:&#47;|&#[xX]2[Ff];|&sol;){2})`;
+const fileScheme = String.raw`file${colon}(?:${sep}${sep}[A-Za-z0-9.\-]*)?`;
+const fileUri = String.raw`(?:${fileScheme}${sep}*)`;
+const longPrefix = String.raw`(?:${twoSeparators}(?:[?.]|%(?:25)?3[Ff]|%(?:25)?2[Ee]|\\u003[Ff]|\\u002[Ee]|\uFF1F|&#63;|&#46;)${sep})`;
 // POSIX 경로 시작: 단어·경로 문자 뒤(src/home/… 같은 상대 경로)가 아니어야 한다. JSON 이스케이프 줄바꿈(\n·\t·\r) 뒤는 허용한다.
 const start = String.raw`(?:(?<![A-Za-z0-9_.~\-\\\/%])|(?<=\\[ntr]))`;
-// 드라이브 문자는 다른 글자 바로 뒤가 아니어야 한다(file:///Users/…의 `e:` 오인 방지). JSON 이스케이프 줄바꿈 뒤는 허용한다.
-const driveStart = String.raw`(?:(?<![A-Za-z])|(?<=\\[ntr]))[A-Za-z]${colon}`;
+// 드라이브 문자는 다른 글자 바로 뒤가 아니어야 한다(file:///Users/…의 `e:` 오인 방지). JSON 이스케이프 줄바꿈 뒤와, 인코딩된 구분자·콜론
+// (`%5C`, `%2F`, `%3A`, `\u005c` …, 끝 글자가 영문자) 바로 뒤는 허용한다.
+const afterEncodedSeparator = String.raw`(?<=%(?:25)?(?:5[Cc]|2[Ff]|3[Aa])|\\u00(?:5[Cc]|2[Ff]|3[Aa]))`;
+const driveStart = String.raw`(?:(?<![A-Za-z])|(?<=\\[ntr])|${afterEncodedSeparator})[A-Za-z]${colon}`;
 const pathEnd = String.raw`(?=${sep}|[\s"'\x60)\]>,;:.]|$)`;
 // UNC 호스트·공유·배포판 이름 한 칸.
 const segment = String.raw`[^\s"'\x60\/\\%&\uFF3C\uFF0F]+`;
-const uncStart = String.raw`(?:\\\\\\\\|\\\\|\/\/)`;
-const wslHost = String.raw`wsl(?:\$|%24|\.localhost)`;
-const domainPrefix = String.raw`${start}${domainName}(?:\\\\|\\u005[Cc]|\\|%5[Cc]|\uFF3C|&#92;|&#[xX]5[Cc];|&bsol;)`;
+const uncStart = twoSeparators;
+const wslHost = String.raw`wsl(?:\$|%(?:25)?24|\\u0024|&#36;|&dollar;|(?:\.|%(?:25)?2[Ee]|\\u002[Ee]|&#46;|&period;)localhost)`;
+const domainPrefix = String.raw`${start}${domainName}(?:\\\\|\\u005[Cc]|\\|%(?:25)?5[Cc]|\uFF3C|&#92;|&#[xX]5[Cc];|&bsol;)`;
 
 const rule = (kind, source, replacement, flags = 'gi') => ({ kind, pattern: new RegExp(source, flags), replacement });
-// Windows 사용자 폴더 규칙 한 쌍: 끝이 확정되는 계정은 `~`, 확정할 수 없는 계정은 이어지는 낱말까지 `~<account-withheld>`.
-const windowsHome = (kind, prefix) => [
-  rule(kind, `${prefix}${account}`, '~'),
-  rule('ambiguous-account', `${prefix}${ambiguousAccount}`, '~<account-withheld>'),
-];
+// 앞부분 정규식 + 계정 폴더 스캐너 규칙. 끝이 확정되는 계정은 clear, 확정할 수 없는 계정은 ambiguous로 바꾸고 ambiguous-account로 센다.
+const accountRule = (kind, prefix, { clear = '~', ambiguous = '~<account-withheld>', ...options } = {}) =>
+  ({ kind, pattern: new RegExp(prefix, 'gi'), account: { clear, ambiguous, options } });
+const windowsHome = (kind, prefix) => [accountRule(kind, prefix)];
 const personalRules = [
   // WSL UNC: \\wsl$\<배포판>\home\<계정>, \\wsl.localhost\…, //wsl.localhost/…, 그 아래 /root·/mnt/<드라이브>/Users/<계정>.
-  // Linux 계정 이름에는 공백이 없으므로 home 아래는 낱말 하나다.
-  rule('wsl-path', String.raw`${start}${uncStart}${wslHost}${sep}+${segment}${sep}+home${sep}+${word}`, '~'),
+  // Linux 계정 이름에는 공백이 없으므로 home 아래는 공백 없는 한 덩어리다(그 안의 문장 부호·유니코드는 모두 이름으로 읽음).
+  accountRule('wsl-path', String.raw`${start}${uncStart}${wslHost}${sep}+${segment}${sep}+home${sep}+`, { spaces: false, posix: true }),
   ...windowsHome('wsl-path', String.raw`${start}${uncStart}${wslHost}${sep}+${segment}${sep}+mnt${sep}+[a-z]${sep}+${usersRoot}${sep}+`),
   rule('wsl-path', String.raw`${start}${uncStart}${wslHost}${sep}+${segment}${sep}+root${pathEnd}`, '~'),
   // Windows 드라이브 사용자 경로: C:\Users\<계정>, C:/Users/<계정>, 혼합·대소문자, JSON 이스케이프, file URI, \\?\ 접두, 인코딩 표기.
@@ -78,15 +137,15 @@ const personalRules = [
   ...windowsHome('user-path', String.raw`${start}(?:${sep}+cygdrive)?${sep}+[a-z]${sep}+${usersRoot}${sep}+`),
   ...windowsHome('user-path', String.raw`${start}${sep}+Volumes${sep}+[^\n\r"'\x60\/\\]{1,64}?${sep}+${usersRoot}${sep}+`),
   // 드라이브 없는 /Users/<계정>(macOS·Windows 루트 기준 경로). 공백 있는 Windows 이름일 수 있어 같은 규칙을 쓴다.
-  ...windowsHome('user-path', String.raw`${start}(?:file:(?:\/\/[^\/\s]*)?)?${sep}+Users${sep}+`),
-  // POSIX 홈: /home/<계정>, /var/home/<계정>, /export/home/<계정>, /usr/home/<계정>, /root. file URI 포함. 계정 이름은 낱말 하나다.
-  rule('user-path', String.raw`${start}(?:file:(?:\/\/[^\/\s]*)?)?${sep}+(?:(?:var|export|usr)${sep}+)?home${sep}+${word}`, '~'),
-  rule('user-path', String.raw`${start}(?:file:(?:\/\/[^\/\s]*)?)?${sep}+root${pathEnd}`, '~'),
+  ...windowsHome('user-path', String.raw`${start}(?:${fileScheme})?${sep}+Users${sep}+`),
+  // POSIX 홈: /home/<계정>, /var/home/<계정>, /export/home/<계정>, /usr/home/<계정>, /root. file URI 포함. 계정 이름은 공백 없는 한 덩어리다.
+  accountRule('user-path', String.raw`${start}(?:${fileScheme})?${sep}+(?:(?:var|export|usr)${sep}+)?home${sep}+`, { spaces: false, posix: true }),
+  rule('user-path', String.raw`${start}(?:${fileScheme})?${sep}+root${pathEnd}`, '~'),
   // 셸의 다른 사용자 홈 표기: ~<계정>/… (뒤에 경로 구분자가 올 때만. 구분자 없는 `~이름`은 근사값 표기와 구분할 수 없음).
-  rule('user-path', String.raw`(?<![A-Za-z0-9_.~\-\\\/%])~(?=[A-Za-z_])[A-Za-z0-9_.\-]*[A-Za-z0-9_\-](?=${sep})`, '~'),
+  // 이름은 숫자로 시작하지 않고 글자를 하나 이상 포함해야 한다(`~200ms/frame` 같은 근사값 표기 제외).
+  accountRule('user-path', String.raw`(?<![A-Za-z0-9_.~\-\\\/%])~(?=[^\d\s~<])`, { spaces: false, posix: true, requireSeparator: true, requireLetter: true }),
   // 기본 이름 PC·Azure AD·Microsoft 계정의 DOMAIN\user. 임의의 도메인 이름은 형식만으로 구분할 수 없다(남은 한계).
-  rule('domain-account', `${domainPrefix}${account}`, '<domain-account>'),
-  rule('ambiguous-account', `${domainPrefix}${ambiguousAccount}`, '<domain-account>'),
+  accountRule('domain-account', domainPrefix, { clear: '<domain-account>', ambiguous: '<domain-account>' }),
   // 이메일. SSH Git 주소(git@github.com:owner/repo, ssh://git@host/…)의 서비스 계정 `git`은 개인 이메일이 아니므로 남긴다.
   // 그 밖의 `이름@호스트`는 이메일로 본다(`git@회사.com: 문장`처럼 콜론 뒤가 공백이면 이메일).
   rule('email', String.raw`(?:(?<![A-Za-z0-9._%+\-])|(?<=\\[ntr]))(?!git(?:@|%40)[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(?::(?![\s\/])|\/))`
@@ -152,11 +211,29 @@ const countMatches = (text, pattern) => {
 const addCount = (counts, kind, amount) => { if (amount) counts[kind] = (counts[kind] ?? 0) + amount; };
 const mergeMax = (counts, found) => { for (const [kind, amount] of Object.entries(found)) counts[kind] = Math.max(counts[kind] ?? 0, amount); };
 
+// 앞부분이 맞은 곳마다 계정 폴더 이름 전체의 범위를 읽어 바꾼다. 계정이 없는 앞부분(`C:\Users\` 끝 등)은 그대로 둔다.
+function replaceAccounts(text, { kind, pattern, account }, counts) {
+  let value = '';
+  let from = 0;
+  pattern.lastIndex = 0;
+  for (let found = pattern.exec(text); found; found = pattern.exec(text)) {
+    const extent = accountExtent(text, found.index + found[0].length, account.options);
+    if (!extent) continue;
+    value += text.slice(from, found.index) + (extent.ambiguous ? account.ambiguous : account.clear);
+    addCount(counts, extent.ambiguous ? 'ambiguous-account' : kind, 1);
+    from = extent.end;
+    pattern.lastIndex = extent.end;
+  }
+  return value + text.slice(from);
+}
+
 // 게시용 비식별화. 같은 입력은 항상 같은 결과이며, 결과를 다시 넣어도 바뀌지 않는다(멱등).
 export function redactForPosting(text) {
   let value = String(text);
   const counts = {};
-  for (const { kind, pattern, replacement } of personalRules) {
+  for (const item of personalRules) {
+    if (item.account) { value = replaceAccounts(value, item, counts); continue; }
+    const { kind, pattern, replacement } = item;
     value = value.replace(pattern, (...args) => {
       addCount(counts, kind, 1);
       return typeof replacement === 'function' ? replacement(...args) : replacement;
@@ -192,7 +269,8 @@ export function detectionViews(text) {
 
 // 이 기기의 홈 경로·계정·호스트 이름. 검사(차단)에만 쓰고 비식별화 결과에는 쓰지 않는다.
 // 계정·호스트 이름은 4자 이상이고 흔한 이름이 아닐 때만 낱말 단위로 찾는다(흔한 낱말 오탐 방지).
-// 공백으로 나뉜 여러 낱말 계정(Windows)은 낱말마다도 찾는다(이름 조각만 남아도 차단). 하이픈·마침표로 나누지 않는다(흔한 낱말 오탐 방지).
+// 공백·문장 부호로 나뉜 계정(`John Smith`, `O''Brien`, `ab+Smith`)은 조각마다도 찾는다(이름 조각만 남아도 차단). 로그인 이름에 흔한
+// 하이픈·마침표·밑줄로는 나누지 않는다(`code-reviewer`의 `reviewer` 같은 흔한 낱말 오탐 방지).
 const genericNames = new Set(['user', 'users', 'admin', 'administrator', 'test', 'guest', 'owner', 'runner', 'ubuntu', 'root', 'default', 'public',
   'home', 'developer', 'codex', 'node', 'vscode', 'local', 'localhost', 'desktop', 'laptop', 'computer', 'docker', 'build', 'github', 'runneradmin']);
 const escapeRegex = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -207,7 +285,7 @@ export function localIdentifiers({ homeDir = null, hostname = null } = {}) {
       items.push(['local-home', new RegExp(escapeRegex(form), 'gi')]);
     }
     const name = homeDir.split(/[\\/]+/).filter(Boolean).at(-1) ?? '';
-    for (const part of new Set([name, ...name.split(/\s+/)].filter(usableName))) {
+    for (const part of new Set([name, ...name.split(/[^\p{L}\p{N}._-]+/u)].filter(usableName))) {
       items.push(['local-account', new RegExp(`${wordStart}${escapeRegex(part)}(?![A-Za-z0-9])`, 'gi')]);
     }
   }

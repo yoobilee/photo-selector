@@ -1889,13 +1889,14 @@ const pieces = (...parts) => parts.join('');
 const fakeKeyLines = ['MIIEowIBAAKCAQEAq7RzW1x9Kp3Lm0Nn5Qv8Ys2Tt4Uu6Ww8Xx0Zz2Aa4Bb6Cc8Dd0', 'Ee2Ff4Gg6Hh8Ii0Jj2Kk4Ll6Mm8Nn0Oo2Pp4Qq6Rr8Ss0Tt2Uu4Vv6Ww8Xx0Yy2Zz4'];
 const fakeKeyBlock = [pieces('-----', 'BEGIN RSA ', 'PRIVATE', ' KEY-----'), ...fakeKeyLines, pieces('-----', 'END RSA ', 'PRIVATE', ' KEY-----')].join('\n');
 const keyLeaks = [...fakeKeyLines.map(line => line.slice(0, 20)), 'PRIVATE KEY'];
-const personalLeaks = ['tester', 'John', 'Smith', '@example.com', 'nas\\home', String.raw`C:\Users`, 'C:/Users'];
+const personalLeaks = ['tester', 'John', 'Smith', 'Brien', '@example.com', 'nas\\home', String.raw`C:\Users`, 'C:/Users'];
 // 원래 글과 JSON 직렬화(역슬래시 이스케이프)된 글 모두에서 찾는다.
 const assertNone = (text, list, label) => {
   for (const item of list) assert.ok(!text.includes(item) && !text.includes(JSON.stringify(item).slice(1, -1)), `${label}: ${item}`);
 };
 // 차단 지적 없이 unknown만 있는 원문: 끝이 불명확한 공백 계정, UNC 공유 Users, 이메일, SSH Git 주소.
-const flowReport = String.raw`No actionable defects were identified in the changes. Details were written to C:\Users\John Smith and \\nas\home\Users\tester\notes.md by tester@example.com; see git@github.com:owner/repo.git for the source.`;
+// 76f35d6 재검토 후속: 이름을 열거하던 규칙이 일부만 가리던 계정 폴더 이름(`O''Brien+Ext`)도 넣는다.
+const flowReport = String.raw`No actionable defects were identified in the changes. Details were written to C:\Users\John Smith and \\nas\home\Users\tester\notes.md by tester@example.com; see git@github.com:owner/repo.git for the source. Logs: C:/Users/O''Brien+Ext/a.log.`;
 // 같은 원문에 개인 키가 든 경우.
 const keyReport = `No actionable defects were identified in the changes. The log printed a key:\n${fakeKeyBlock}\nfrom C:\\Users\\tester\\.ssh\\id_rsa.`;
 
@@ -1928,8 +1929,8 @@ test('PR #50 전체 흐름: 개인정보·인증값이 든 원문 수신부터 �
     const draftFile = join(s.directory, out.adminDraft.draftPath);
     const draft = readFileSync(draftFile, 'utf8');
     assertNone(draft, personalLeaks, '초안');
-    assert.ok(draft.includes(String.raw`Details were written to ~<account-withheld> ~\notes.md by <email>; see git@github.com:owner/repo.git for the source.`));
-    assert.match(draft, /치환: ambiguous-account 1건, email 1건, unc-path 1건/);
+    assert.ok(draft.includes(String.raw`Details were written to ~<account-withheld> ~\notes.md by <email>; see git@github.com:owner/repo.git for the source. Logs: ~/a.log.`));
+    assert.match(draft, /치환: ambiguous-account 1건, email 1건, unc-path 1건, user-path 1건/);
     // review:attention도 같은 초안을 만든다.
     assert.equal(await run(), 0); assert.equal(s.cliOut.at(-1).draftPath, out.adminDraft.draftPath); assert.equal(s.cliOut.at(-1).localOnly, undefined);
     // 6~7. 허용된 판단 작성 후 게시 전 전체 검사(--check-draft). 파일 내용은 출력하지 않는다.
@@ -2113,4 +2114,41 @@ test('교차 검토: 근거 영역의 리뷰어 글은 코드 표기 안에만 �
   const prose = outsideFence.replace(/(`+) [\s\S]*? \1|`[^`\n]*`/g, '');
   assert.ok(!/<details|<!-- hide|<b>|\[x\]: https/.test(prose), prose.slice(0, 200));
   assert.ok(outsideFence.includes('`<details><summary>ok</summary> [x]: https://example.com/p.png <!-- hide`'));
+});
+
+// ---- --check-draft 계약(76f35d6 재검토 후속 점검) -----------------------------------------------------------------------------
+// 게시 전 검사는 읽기 전용이다. 파일·ledger·GitHub에 쓰지 않고, 확인 문구를 만들지 않으며, 통과해도 --confirm의 재검증을 대신하지 않는다.
+test('--check-draft 계약: 읽기 전용, 확인 문구 없음, 통과 결과로 --confirm·개인정보 검사를 건너뛸 수 없음', async t => {
+  const { s, run, publish } = await flowSetup(t, flowReport);
+  assert.equal(await publish(), 2);
+  const draftPath = s.outputs[0].adminDraft.draftPath;
+  const draftFile = join(s.directory, draftPath);
+  const judged = readFileSync(draftFile, 'utf8').replace('- 판단 메모: (작성)', '- 판단 메모: 확인함');
+  writeFileSync(draftFile, judged);
+  const snapshot = () => s.files().map(name => [name, sha256(readFileSync(join(s.directory, name)))]);
+  const before = snapshot();
+  const ghBefore = s.ghCalls.length;
+  // 통과·실패 모두 파일을 만들거나 바꾸지 않는다.
+  assert.equal(await run('--check-draft', draftPath), 0, s.cliErr.at(-1));
+  const passed = s.cliOut.at(-1);
+  assert.equal(passed.state, 'draft-postable'); assert.equal(passed.published, false); assert.equal(passed.approved, false);
+  for (const key of ['confirmation', 'confirmationPath', 'evidenceHash', 'text']) assert.equal(Object.hasOwn(passed, key), false, key);
+  assert.equal(await run('--check-draft', 'missing.md'), 1);
+  writeFileSync(join(s.directory, 'note.txt'), 'not a draft');
+  const withNote = snapshot();
+  assert.equal(await run('--check-draft', 'note.txt'), 1); assert.match(s.cliErr.at(-1), /관리자 검토 초안이 아니거나/);
+  assert.ok(!s.cliErr.at(-1).includes('not a draft'));
+  assert.deepEqual(snapshot(), withNote);
+  assert.deepEqual(withNote.filter(([name]) => name !== 'note.txt'), before);
+  // GitHub에는 읽기만 했다(쓰기·dispatch 0).
+  assert.deepEqual(writes(s.ghCalls.slice(ghBefore)), []); assert.equal(s.f.dispatches.length, 0);
+  // 통과한 초안이라도 게시본이 바뀌면 --confirm이 다시 대조해 거부한다(게시 전 검사 결과를 믿지 않음).
+  assert.equal(await run('--confirm', s.post(judged.replace('by <email>', 'by someone'))), 1);
+  assert.match(s.cliErr.at(-1), /판단 영역 밖의 근거/);
+  // 판단 영역에 개인정보를 넣으면 게시 전 검사도 거부한다.
+  writeFileSync(draftFile, judged.replace('확인함', String.raw`C:\Users\Jane O''Doe+X 확인`));
+  assert.equal(await run('--check-draft', draftPath), 1); assert.match(s.cliErr.at(-1), /검출 종류: /);
+  assert.ok(!/Jane|Doe/.test(s.cliErr.join('\n')));
+  // --check-draft와 --confirm은 함께 받지 않는다(인수 오류).
+  assert.equal(await run('--check-draft', draftPath, '--confirm', '1'), 1); assert.match(s.cliErr.at(-1), /^사용법:/);
 });
