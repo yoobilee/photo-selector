@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { localFixture, pr28Report, pr34Report, pr37FinalReport, pr40FinalReport, cleanJobLog, pr40FinalJobLog, completeJobLog, jobLogStart, jobLogEnd } from './review-local-fixture.mjs';
 import { runPluginPublication, collectPluginResult, pluginPublicationFailureMessage } from './review-plugin-cli.mjs';
 import { runAttentionCli, parseAttentionArgs, attentionFailureMessage } from './review-attention-cli.mjs';
-import { parseJobCommands, ledgerFileName, draftMarker, classifyCheck, buildAttentionDraft, maxDraftChars, jobLogBlockers, interpretStoredResult,
+import { parseJobCommands, ledgerFileName, draftMarker, classifyCheck, buildAttentionDraft, maxDraftBytes, jobLogBlockers, interpretStoredResult,
   publicationState, decidePublication, nodeFiles } from './review-attention.mjs';
 import { analyzeReviewText, parserVersion } from './review-result-parser.mjs';
 import { reportHash, sha256 } from './review-gate-core.mjs';
@@ -127,7 +127,8 @@ test('PR #34 원문: 게시 차단 시 기존 ledger·job 기록으로 관리자
   assert.match(draft, /\| Build \| `npm run build` \| 확인 불가 1건\(리뷰어 글 블록 이후\) \|/);
   assert.match(draft, /\| E2E \| `npm run test:e2e` \| 기록 없음 \|/);
   // 6절은 초안 생성 시점의 현재 CI가 아니라 리뷰 완료 시점 ledger 기록이다(Issue #49: 근거 영역에 변동 값을 넣지 않음).
-  assert.match(draft, /\| GitHub check: verify \| passed \|/);
+  // 기록 값은 코드 표기로 넣는다(Issue #49 후속: 근거 영역의 글이 Markdown·HTML로 해석되지 않게).
+  assert.match(draft, /\| `GitHub check: verify` \| `passed` \|/);
   assert.match(draft, /unknown 1건/); assert.match(draft, /exit 0이 아닌 명령 2건/);
   assert.match(draft, /- unknown 사유\(현재 parser v4 재해석 진단[^\n]*\n {2}- 첫 문장이 관찰한 "지적 없음" 선언 문형이 아님[^\n]*: `No actionable regressions found;`/);
   assert.match(draft, /- 저장 결과와 현재 parser 재해석\(지적 집계·리뷰어 검사\)이 같습니다\./);
@@ -153,13 +154,13 @@ test('PR #28 원문: 리뷰어 검사 실패·환경 원인 주장·미실행을
   assert.equal(state, 'review-checks-need-attention'); assert.equal(adminDraft.jobLog.status, 'unavailable');
   const draft = readFileSync(adminDraft.draftPath, 'utf8');
   assert.match(draft, /`reviewer-check-failed`/);
-  assert.match(draft, /\| `privacyGuard` \| 실패 \| - \| 환경의 임시 폴더 생성 권한 제한 \(확인 안 됨\) \|/);
+  assert.match(draft, /\| `privacyGuard` \| 실패 \| - \| `환경의 임시 폴더 생성 권한 제한` \(확인 안 됨\) \|/);
   assert.match(draft, /리뷰어가 원문에서 미실행·건너뜀으로 보고: `Build`\(미실행\), `E2E`\(미실행\)/);
   assert.match(draft, /\| Lint \| `npm run lint` \| 확인 불가 \|/);
   // 초안은 `--confirm`이 다시 만드는 것과 같도록 저장된 사본 기준(사본 없음)으로 쓰고, 조회 실패 사유는 wrapper 출력에 남긴다(Issue #49).
   assert.match(draft, /job 실행 기록 확인 불가: job 로그 사본이 없습니다/);
   assert.match(adminDraft.jobLog.reason, /plugin job 로그 파일을 읽지 못했습니다/); assert.equal(adminDraft.draftJobLogStatus, 'missing');
-  assert.match(draft, /환경 원인\("환경의 임시 폴더 생성 권한 제한"\)은 리뷰어의 주장이며 확인되지 않았습니다/);
+  assert.match(draft, /환경 원인\(`환경의 임시 폴더 생성 권한 제한`\)은 리뷰어의 주장이며 확인되지 않았습니다/);
   assert.equal(s.files().filter(name => name.endsWith('.job-log.json')).length, 0);
   assert.deepEqual(writes(s.ghCalls), []);
 });
@@ -390,14 +391,14 @@ test('초안은 명령 목록이 많아도 GitHub 댓글 상한 안에 들어가
   const { adminDraft } = s.outputs[0];
   assert.equal(adminDraft.state, 'ready');
   const draft = readFileSync(adminDraft.draftPath, 'utf8');
-  assert.ok(draft.length <= maxDraftChars, String(draft.length));
+  assert.ok(Buffer.byteLength(draft) <= maxDraftBytes, String(Buffer.byteLength(draft)));
   for (const text of [pr34Report, s.target.head, s.target.base, `<!-- ${draftMarker} ${adminDraft.draftKey} -->`]) assert.ok(draft.includes(text));
   assert.match(draft, /완료 기록 없는 명령 \d+건은 생략했습니다/); assert.match(draft, /확인 불가 줄 \d+건은 생략했습니다/);
   // 원문만으로 상한을 넘는 일은 없지만(원문 16,000바이트 상한), 생략 뒤에도 넘으면 초안을 만들지 않고 실패로 알린다.
   const huge = buildAttentionDraft.bind(null);
   assert.throws(() => huge({ target: s.target, risk: 'high', implementedBy: 'claude', blockers: ['findings'], remoteChecks: [],
     ledger: { path: 'l.json', ledgerHash: '0'.repeat(64), recovered: false }, jobLog: { status: 'missing', reason: 'x' },
-    result: { findings: { critical: 0, high: 0, medium: 0, low: 0, unknown: 1 }, reviewerChecks: [], report: 'z'.repeat(maxDraftChars),
+    result: { findings: { critical: 0, high: 0, medium: 0, low: 0, unknown: 1 }, reviewerChecks: [], report: 'z'.repeat(maxDraftBytes),
       source: { jobId: 'j', threadId: 't', turnId: 'u', startedAt: 'a', completedAt: 'b', outputHash: '0'.repeat(64) } } }),
   error => error.code === 'review-attention-draft-too-large');
 });
@@ -1535,7 +1536,7 @@ test('Issue #49: 차단된 리뷰의 관리자 초안은 원문의 경로·이�
   // 원문 hash와 게시용 사본 hash·규칙을 함께 남긴다. 원문 자체는 초안에 없다.
   assert.ok(draft.includes(reportHash(leakyFindingsReport)));
   assert.ok(draft.includes(sha256(redactForPosting(leakyFindingsReport).text)));
-  assert.match(draft, /비식별화 규칙: `photo-selector-redaction:v1` \(치환: email 1건, user-path 1건, wsl-path 2건\)/);
+  assert.match(draft, /비식별화 규칙: `photo-selector-redaction:v2` \(치환: email 1건, user-path 1건, wsl-path 2건\)/);
   assert.ok(!draft.includes(leakyFindingsReport));
   assert.deepEqual(privacyFindings(draft), {});
   // 원본 ledger는 바뀌지 않고 원문을 그대로 가진다.
@@ -1877,4 +1878,239 @@ test('Issue #49: 이미 게시 요청한 결과에 개인정보 형식이 있으
       { action: 'receipt' });
   }
   assert.match(pluginPublicationFailureMessage({ code: 'review-parser-mismatch' }), /자동 게시 차단 사유가 있습니다/);
+});
+
+// ---- PR #50 Native 리뷰 지적과 교차 검토 보강(Issue #49 후속) -------------------------------------------------------------
+// 모든 fixture는 가상 계정·경로·가짜 키를 쓴다. 가짜 키 머리·끝 줄은 실행 중에 조립한다.
+import { attentionOutput } from './review-plugin-cli.mjs';
+import { judgementProblem, maxCommentBytes, maxJudgementBytes, localPathView } from './review-attention.mjs';
+
+const pieces = (...parts) => parts.join('');
+const fakeKeyLines = ['MIIEowIBAAKCAQEAq7RzW1x9Kp3Lm0Nn5Qv8Ys2Tt4Uu6Ww8Xx0Zz2Aa4Bb6Cc8Dd0', 'Ee2Ff4Gg6Hh8Ii0Jj2Kk4Ll6Mm8Nn0Oo2Pp4Qq6Rr8Ss0Tt2Uu4Vv6Ww8Xx0Yy2Zz4'];
+const fakeKeyBlock = [pieces('-----', 'BEGIN RSA ', 'PRIVATE', ' KEY-----'), ...fakeKeyLines, pieces('-----', 'END RSA ', 'PRIVATE', ' KEY-----')].join('\n');
+const keyLeaks = [...fakeKeyLines.map(line => line.slice(0, 20)), 'PRIVATE KEY'];
+const personalLeaks = ['tester', 'John', 'Smith', '@example.com', 'nas\\home', String.raw`C:\Users`, 'C:/Users'];
+// 원래 글과 JSON 직렬화(역슬래시 이스케이프)된 글 모두에서 찾는다.
+const assertNone = (text, list, label) => {
+  for (const item of list) assert.ok(!text.includes(item) && !text.includes(JSON.stringify(item).slice(1, -1)), `${label}: ${item}`);
+};
+// 차단 지적 없이 unknown만 있는 원문: 끝이 불명확한 공백 계정, UNC 공유 Users, 이메일, SSH Git 주소.
+const flowReport = String.raw`No actionable defects were identified in the changes. Details were written to C:\Users\John Smith and \\nas\home\Users\tester\notes.md by tester@example.com; see git@github.com:owner/repo.git for the source.`;
+// 같은 원문에 개인 키가 든 경우.
+const keyReport = `No actionable defects were identified in the changes. The log printed a key:\n${fakeKeyBlock}\nfrom C:\\Users\\tester\\.ssh\\id_rsa.`;
+
+// 실제 CLI 진입 함수(review:publish·review:attention)를 같은 가짜 GitHub·git·파일 경로로 부른다. cwd는 ledger가 있는 임시 폴더다.
+const flowSetup = async (t, report) => {
+  const s = await setup(t, { report, log: completeJobLog(report, leakyEvents) });
+  const gh = args => { s.ghCalls.push(args); return s.f.gh(args); };
+  const run = (...extra) => runAttentionCli({ argv: ['owner/repo', '1', ...extra], gh, git: gitFor(s), homeDir: home, hostname: fixtureHost, cwd: s.directory,
+    out: text => s.cliOut.push(JSON.parse(text)), err: text => s.cliErr.push(text) });
+  return { s, run, publish: () => s.publish({ cwd: s.directory }) };
+};
+
+test('PR #50 전체 흐름: 개인정보·인증값이 든 원문 수신부터 관리자 게시 재현·--confirm 확인까지 실제 CLI 진입점으로 재현', async t => {
+  await t.test('개인정보만 있는 원문: 비식별화 초안 → 판단 작성 → 게시 전 검사 → 게시 재현 → --confirm 대조·차단 → 확인 문구', async t => {
+    const { s, run, publish } = await flowSetup(t, flowReport);
+    // 1~3. 원문 수신, 원본 ledger 저장(원문·원문 hash 유지), 개인정보 검사로 자동 게시 차단.
+    assert.equal(await publish(), 2);
+    const ledgerText = readFileSync(s.ledgerPath, 'utf8');
+    const ledger = JSON.parse(ledgerText);
+    assert.equal(ledger.result.report, flowReport); assert.equal(ledger.result.source.outputHash, reportHash(flowReport));
+    const snapshot = JSON.parse(readFileSync(`${s.ledgerPath}.job-log.json`, 'utf8'));
+    assert.ok(snapshot.log.includes(flowReport)); assert.equal(snapshot.logSha256, sha256(snapshot.log));
+    const out = s.outputs[0];
+    assert.ok(out.blockers.includes('privacy'));
+    // 4. 화면 출력: 경로는 실행 위치 기준 상대 경로라 홈 경로가 없고, 진단 자료의 개인정보도 가린다.
+    assert.equal(out.adminDraft.localOnly, undefined);
+    assert.ok(!out.adminDraft.draftPath.includes('/') && !out.adminDraft.draftPath.includes('\\'), out.adminDraft.draftPath);
+    assertNone(JSON.stringify(s.outputs), [...personalLeaks, s.directory], 'wrapper 출력');
+    // 5. 안전한 관리자 보고서 생성: 계정 이름 조각 없이 가리고 SSH Git 주소는 유지한다.
+    const draftFile = join(s.directory, out.adminDraft.draftPath);
+    const draft = readFileSync(draftFile, 'utf8');
+    assertNone(draft, personalLeaks, '초안');
+    assert.ok(draft.includes(String.raw`Details were written to ~<account-withheld> ~\notes.md by <email>; see git@github.com:owner/repo.git for the source.`));
+    assert.match(draft, /치환: ambiguous-account 1건, email 1건, unc-path 1건/);
+    // review:attention도 같은 초안을 만든다.
+    assert.equal(await run(), 0); assert.equal(s.cliOut.at(-1).draftPath, out.adminDraft.draftPath); assert.equal(s.cliOut.at(-1).localOnly, undefined);
+    // 6~7. 허용된 판단 작성 후 게시 전 전체 검사(--check-draft). 파일 내용은 출력하지 않는다.
+    const judged = draft.replace('- 판단 메모: (작성)', '- 판단 메모: 비식별화 사본과 job 기록을 확인함\n  - 근거: **원격 CI 성공**, `npm run test:gate` 통과 → 병합 판단 보류 ✅');
+    writeFileSync(draftFile, judged);
+    assert.equal(await run('--check-draft', out.adminDraft.draftPath), 0, s.cliErr.at(-1));
+    const checked = s.cliOut.at(-1);
+    assert.equal(checked.state, 'draft-postable'); assert.equal(checked.reportHash, reportHash(judged));
+    assert.ok(checked.bytes <= maxCommentBytes && checked.judgementBytes <= maxJudgementBytes);
+    assert.ok(!JSON.stringify(checked).includes('비식별화 사본과 job 기록을 확인함'));
+    // 금지 표기·개인정보를 넣은 초안은 게시 전 검사에서 거부한다.
+    writeFileSync(draftFile, judged.replace('- 판단 메모:', '```\n- 판단 메모:'));
+    assert.equal(await run('--check-draft', out.adminDraft.draftPath), 1); assert.match(s.cliErr.at(-1), /위반: 코드 블록/);
+    writeFileSync(draftFile, judged.replace('- 판단 메모:', String.raw`- C:\Users\Jane Doe 확인` + '\n- 판단 메모:'));
+    assert.equal(await run('--check-draft', out.adminDraft.draftPath), 1); assert.match(s.cliErr.at(-1), /검출 종류: ambiguous-account 1/);
+    assert.ok(!s.cliErr.join('\n').includes('Jane'));
+    writeFileSync(draftFile, judged);
+    // 8. 관리자 게시를 fixture에서 재현한다(실제 GitHub 아님).
+    const url = s.post(judged);
+    // 9. --confirm: 저장 초안이 아니라 ledger·job 로그로 다시 만든 근거와 대조.
+    assert.equal(await run('--confirm', url), 0, s.cliErr.at(-1));
+    const prepared = s.cliOut.at(-1);
+    assert.equal(prepared.state, 'awaiting-admin-post'); assert.equal(prepared.confirmation.evidenceHash, reportHash(judged));
+    // 10. 근거 변조·판단 영역의 개인정보·인증값은 거부한다.
+    const tampered = judged.replace('by <email>', 'by nobody');
+    assert.notEqual(tampered, judged);
+    assert.equal(await run('--confirm', s.post(tampered, admin, 401)), 1); assert.match(s.cliErr.at(-1), /판단 영역 밖의 근거/);
+    assert.equal(await run('--confirm', s.post(judged.replace('- 판단 메모:', `- 키 ${fakeKeyLines[0]}\n- 판단 메모:`).replace('(작성)', `Bearer ${'k'.repeat(30)}`), admin, 402)), 1);
+    assert.match(s.cliErr.at(-1), /검출 종류: bearer-token 1/);
+    assertNone(s.cliErr.join('\n'), [...keyLeaks, 'kkkkkkkk'], '오류 출력');
+    // 11. 정상 자료의 확인 문구: 파일만 만들고 게시하지 않는다.
+    const confirmationFile = join(s.directory, prepared.confirmationPath);
+    assert.match(readFileSync(confirmationFile, 'utf8'), /^\/review-gate\n```json\n/);
+    assert.equal(prepared.published, false); assert.equal(prepared.approved, false);
+    // 12. 외부 전송 0건: GitHub 쓰기·dispatch 없음, gh 호출 인자에도 개인정보가 없다. 원본 ledger는 그대로다.
+    assert.deepEqual(writes(s.ghCalls), []); assert.equal(s.f.dispatches.length, 0);
+    assertNone(JSON.stringify(s.ghCalls), personalLeaks, 'gh 호출');
+    assertNone(JSON.stringify([s.cliOut, s.cliErr]), [...personalLeaks, s.directory], 'review:attention 출력');
+    assert.equal(readFileSync(s.ledgerPath, 'utf8'), ledgerText);
+  });
+  await t.test('개인 키가 든 원문: 전송·초안 생성 차단, 화면·오류 출력에 키 조각 없음, 원본 ledger·job 로그는 로컬 보존', async t => {
+    const { s, run, publish } = await flowSetup(t, keyReport);
+    assert.equal(await publish(), 2);
+    const ledgerText = readFileSync(s.ledgerPath, 'utf8');
+    assert.equal(JSON.parse(ledgerText).result.report, keyReport);
+    assert.ok(JSON.parse(readFileSync(`${s.ledgerPath}.job-log.json`, 'utf8')).log.includes(fakeKeyBlock));
+    const out = s.outputs[0];
+    assert.ok(out.blockers.includes('privacy'));
+    assert.equal(out.adminDraft.state, 'privacy-blocked'); assert.match(out.adminDraft.reason, /검출 종류: .*private-key 1/);
+    assert.match(out.result.report, /<secret:private-key>/);
+    assertNone(JSON.stringify(s.outputs), [...keyLeaks, 'tester'], 'wrapper 출력');
+    assert.equal(await run(), 1); assert.match(s.cliErr.at(-1), /private-key/);
+    assertNone(s.cliErr.join('\n'), keyLeaks, 'review:attention 오류');
+    assert.deepEqual(s.files().filter(name => name.includes('.attention-')), []);
+    assert.deepEqual(writes(s.ghCalls), []); assert.equal(s.f.dispatches.length, 0);
+    assertNone(JSON.stringify(s.ghCalls), [...keyLeaks, 'tester'], 'gh 호출');
+    assert.equal(readFileSync(s.ledgerPath, 'utf8'), ledgerText);
+  });
+});
+
+test('PR #50 High: wrapper 진단 출력(attentionOutput)은 원문·발췌·명령의 개인 키 블록 전체를 가린다', () => {
+  const clean = interpretStoredResult({ v: 4, findings: { critical: 0, high: 0, medium: 0, low: 0, unknown: 0 }, reviewerChecks: [], report: 'x' });
+  const interpretation = structuredClone(clean);
+  interpretation.current.unknownReasons = [{ kind: 'sentence-unrecognized', offset: 1, excerpt: fakeKeyLines[0] }, { kind: 'sentence-unrecognized', offset: 2, excerpt: fakeKeyLines[1] }];
+  interpretation.failedChecks = [{ name: `check ${fakeKeyBlock.split('\n')[0]}`, status: 'failed', sources: ['current'] }];
+  const result = { report: keyReport, reviewerChecks: [], checks: [], findings: clean.effectiveFindings };
+  const jobLog = { status: 'captured', commands: [{ at: '2026-11-21T00:00:00Z', command: `echo ${fakeKeyLines[0]}`, status: 'failed', exitCode: 1, truncated: false }],
+    unfinished: [], ambiguous: [], completion: { reviewStarted: true, reviewOutput: true, finalOutput: true } };
+  const printed = JSON.stringify(attentionOutput(result, ['privacy'], jobLog, home, interpretation));
+  assertNone(printed, keyLeaks, 'attentionOutput');
+  assert.ok(printed.includes('<secret:private-key>'));
+});
+
+test('PR #50 Medium: 관리자 판단 영역은 허용 목록 밖 Markdown·문자를 거부해 근거 영역 표시가 바뀌지 않게 한다', async t => {
+  const refusedCases = [
+    // 리뷰 지적 재현: 줄 수 홀짝만 보던 코드 블록 검사를 통과하던 형태.
+    ['````text\n본문\n```', 'code-block'], ['```text\n본문\n~~~', 'code-block'], ['```\n본문\n``` 뒤 글자', 'code-block'], ['```\n```\n```', 'code-block'],
+    ['~~~\n닫히지 않은 블록', 'code-block'], ['    들여쓴 코드', 'indented-code'], ['- 목록\n\n      들여쓴 코드', 'indented-code'], ['> ```\n> 본문', 'html'],
+    ['- ```\n  본문', 'code-block'],
+    // 교차 검토: 각주·참조 링크·정의·이미지·추적 이미지·HTML·엔티티·표·제목·인용문·구분선.
+    ['근거[^1]\n\n[^1]: 각주 정의', 'link'], ['[근거][ref]\n\n[ref]: https://github.com/owner/repo', 'link'], ['[ref]: https://github.com/owner/repo', 'link'],
+    ['![추적](https://example.com/pixel.png)', 'address'], ['![](https://github.com/owner/repo/assets/1)', 'address'], ['![](https://github.com/owner/repo)', 'link'],
+    ['[링크](https://github.com/owner/repo)', 'link'],
+    ['<img src="https://example.com/p.png">', 'html'], ['<details><summary>근거</summary>', 'html'], ['<https://github.com/owner/repo>', 'html'],
+    ['&lt;!-- 숨김 --&gt;', 'entity'], ['방향&#x202E;제어', 'entity'], ['&nbsp;', 'entity'],
+    ['| a | b |\n|---|---|', 'table'], ['## 9. 결론', 'heading'], ['- # 목록 안 제목', 'heading'], ['1. ## 순서 목록 안 제목', 'heading'], ['> 인용', 'html'],
+    ['---', 'thematic-break'], ['***', 'thematic-break'], ['- - -', 'thematic-break'], ['___', 'thematic-break'], ['- ---', 'thematic-break'],
+    ['가짜 제목\n===', 'setext'], ['가짜 제목\n-', 'setext'], ['$$\nx\n$$', 'math'], ['https://example.com/track.png', 'address'], ['www.example.com', 'address'],
+    ['https://github.com/user-attachments/assets/1', 'address'], ['`짝 없는 코드', 'inline-code'],
+    // 유니코드 유사·방향 제어·폭 없는 문자·탭·채움 문자.
+    ['＃ 전각 제목', 'character'], ['ｐｈｏｔｏ', 'character'], ['аdmin 키릴 문자', 'character'], ['방향\u202E제어', 'character'], ['영폭\u200B문자', 'character'],
+    ['격리\u2066문자', 'character'], ['\t탭', 'character'], ['채움\u3164문자', 'character'], ['소프트\u00AD하이픈', 'character'], ['결합\u0301문자', 'character'],
+    // 판단 영역 marker의 변형·중복·예약 이름.
+    ['<!-- photo-selector-admin-judgement:end -->', 'marker'], ['photo-selector-admin-judgement:end', 'marker'], ['PHOTO SELECTOR ADMIN judgement', 'marker'],
+    ['photo_selector_admin-review-draft:v2', 'marker'],
+  ];
+  for (const [region, problem] of refusedCases) assert.equal(judgementProblem(region), problem, JSON.stringify(region));
+  const accepted = [
+    '- [ ] 차단 지적을 수정하고 새 HEAD를 다시 리뷰할 계획', '- [x] 확인함\n  - 하위 목록: **굵게**, *기울임*, ~~취소~~, `npm run test:gate`',
+    '1. 순서 목록\n2) 두 번째\n\n일반 문장 #49, 점수 === 기준, A & B, 50% 진행 → 완료 ✅', '근거: https://github.com/owner/repo/pull/50#issuecomment-1',
+    '「인용」·『참고』… ① 단계 — 확인 ※ 메모', '',
+  ];
+  for (const region of accepted) assert.equal(judgementProblem(region), null, JSON.stringify(region));
+
+  // --confirm 경로에서도 같은 규칙으로 거부하고, 위반 종류를 고정 문구로 알린다.
+  const { s, run, publish } = await flowSetup(t, flowReport);
+  assert.equal(await publish(), 2);
+  const draft = readFileSync(join(s.directory, s.outputs[0].adminDraft.draftPath), 'utf8');
+  let id = 500;
+  for (const [region, problem] of refusedCases) {
+    const body = draft.replace('- 판단 메모: (작성)', `- 판단 메모:\n${region}`);
+    assert.equal(await run('--confirm', s.post(body, admin, id++)), 1, region);
+    assert.match(s.cliErr.at(-1), /관리자 판단 영역이 규칙에 맞지 않습니다.*\(위반: /, `${region} (${problem})`);
+  }
+  assert.equal(await run('--confirm', s.post(draft.replace('- 판단 메모: (작성)', `- 판단 메모:\n${accepted[1]}\n${accepted[2]}`), admin, id++)), 0, s.cliErr.at(-1));
+  assert.deepEqual(writes(s.ghCalls), []); assert.equal(s.f.dispatches.length, 0);
+});
+
+test('교차 검토: 보고서 크기는 판단 영역을 포함한 전체를 UTF-8 바이트로 검사하고 원문을 잘라 맞추지 않는다', async t => {
+  assert.equal(maxCommentBytes, 65_536); assert.equal(maxDraftBytes + maxJudgementBytes, maxCommentBytes);
+  // 판단 영역: 한글 4,001자(12,003바이트)는 글자 수로는 상한 안이지만 바이트로 초과한다.
+  assert.equal(judgementProblem('가'.repeat(4_000)), null);
+  assert.equal(judgementProblem('가'.repeat(4_001)), 'too-long');
+  // 초안: 한글 원문 20,000자(60,000바이트)는 글자 수 상한(이전 60,000자) 안이지만 바이트 상한을 넘어 만들지 않는다(원문을 자르지 않음).
+  const { s, run, publish } = await flowSetup(t, flowReport);
+  assert.equal(await publish(), 2);
+  const paths = attentionPaths(s.ledgerPath);
+  const ledger = readAttentionLedger({ paths, target: s.target, implementedBy: 'claude', files: nodeFiles, ignoreLock: true });
+  const jobLog = loadJobLog({ paths, result: ledger.result, files: nodeFiles });
+  const input = { target: s.target, risk: 'high', implementedBy: 'claude', blockers: ['privacy'], ledger, jobLog };
+  assert.throws(() => buildAttentionDraft({ ...input, result: { ...ledger.result, report: '가'.repeat(20_000) } }), error => error.code === 'review-attention-draft-too-large');
+  const fits = buildAttentionDraft({ ...input, result: { ...ledger.result, report: '가'.repeat(12_000) } });
+  assert.ok(Buffer.byteLength(fits.body) <= maxDraftBytes && fits.body.includes('가'.repeat(12_000)));
+  // 게시본 전체가 댓글 상한을 넘으면 게시 전 검사·확인 모두 거부한다.
+  const draftFile = join(s.directory, s.outputs[0].adminDraft.draftPath);
+  const draft = readFileSync(draftFile, 'utf8');
+  const huge = draft.replace('- 판단 메모: (작성)', `- 판단 메모: ${'a'.repeat(maxCommentBytes)}`);
+  writeFileSync(draftFile, huge);
+  assert.equal(await run('--check-draft', s.outputs[0].adminDraft.draftPath), 1); assert.match(s.cliErr.at(-1), /GitHub 댓글 상한\(65,536바이트/);
+  assert.equal(await run('--confirm', s.post(huge)), 1); assert.match(s.cliErr.at(-1), /GitHub 댓글 상한\(65,536바이트/);
+  const long = draft.replace('- 판단 메모: (작성)', `- 판단 메모: ${'가'.repeat(4_001)}`);
+  assert.equal(await run('--confirm', s.post(long, admin, 401)), 1); assert.match(s.cliErr.at(-1), /위반: 12,000바이트 초과/);
+});
+
+test('교차 검토: 화면의 로컬 경로는 저장소 기준 상대 경로로 쓰고, 절대 경로가 필요하면 공유 금지를 표시한다', async t => {
+  assert.deepEqual(localPathView(join('C:\\repo', '.git', 'x.md'), 'C:\\repo'), { path: '.git/x.md', shareable: true });
+  assert.deepEqual(localPathView('D:\\other\\x.md', 'C:\\repo'), { path: 'D:\\other\\x.md', shareable: false });
+  assert.deepEqual(parseAttentionArgs(['owner/repo', '1', '--check-draft', 'a.md']), { repository: 'owner/repo', number: 1, confirm: null, checkDraft: 'a.md' });
+  for (const extra of [['--check-draft'], ['--check-draft', '--confirm'], ['--check-draft', 'a.md', '--confirm', '1'], ['--confirm', '1', '--check-draft', 'a.md']]) {
+    assert.equal(parseAttentionArgs(['owner/repo', '1', ...extra]), null, extra.join(' '));
+  }
+  // 실행 위치가 ledger 폴더 밖이면(이 테스트의 기본 cwd) 절대 경로와 공유 금지 표시를 함께 쓴다.
+  const s = await setup(t, { report: flowReport, log: completeJobLog(flowReport, leakyEvents) });
+  assert.equal(await s.publish(), 2);
+  assert.match(s.outputs[0].adminDraft.localOnly, /공유하지 마세요/);
+  assert.equal(await s.attention(), 0); assert.match(s.cliOut.at(-1).localOnly, /공유하지 마세요/);
+  assert.equal(await s.attention('--check-draft', join(s.directory, 'missing.md')), 1); assert.match(s.cliErr.at(-1), /초안 파일을 읽지 못했습니다/);
+  assert.ok(!s.cliErr.at(-1).includes(s.directory));
+  // 오류 처리 경로는 원시 오류(경로·키가 든 메시지)를 출력하지 않는다.
+  for (const message of [fakeKeyBlock, String.raw`ENOENT C:\Users\John Smith\x`]) {
+    for (const text of [attentionFailureMessage({ code: 'unexpected', message }), pluginPublicationFailureMessage({ code: 'unexpected', message })]) {
+      assertNone(text, [...keyLeaks, 'John'], 'failure message');
+    }
+  }
+});
+
+test('교차 검토: 근거 영역의 리뷰어 글은 코드 표기 안에만 두어 HTML·Markdown으로 해석되지 않는다', async t => {
+  const s = await setup(t, { report: leakyReport, log: completeJobLog(leakyReport, leakyEvents) });
+  assert.equal(await s.publish(), 2);
+  const paths = attentionPaths(s.ledgerPath);
+  const ledger = readAttentionLedger({ paths, target: s.target, implementedBy: 'claude', files: nodeFiles, ignoreLock: true });
+  const jobLog = loadJobLog({ paths, result: ledger.result, files: nodeFiles });
+  const hostile = '<details><summary>ok</summary> [x]: https://example.com/p.png <!-- hide';
+  const cause = { kind: 'environment-claimed', text: hostile };
+  const interpretation = structuredClone(ledger.interpretation);
+  interpretation.failedChecks = [{ name: 'Unit tests', status: 'failed', sources: ['current'], cause }];
+  const result = { ...ledger.result, reviewerChecks: [{ name: 'Unit tests', status: 'failed', count: null, cause }], checks: [{ name: hostile, status: '<b>passed</b>' }] };
+  const draft = buildAttentionDraft({ target: s.target, risk: 'high', implementedBy: 'claude', result, blockers: ['findings', 'privacy'], ledger, jobLog, interpretation }).body;
+  // 코드 표기를 벗긴 근거 영역(부록 물결 코드 블록 제외)에는 리뷰어 글의 HTML이 남지 않는다.
+  const outsideFence = draft.slice(0, draft.indexOf('## 부록'));
+  const prose = outsideFence.replace(/(`+) [\s\S]*? \1|`[^`\n]*`/g, '');
+  assert.ok(!/<details|<!-- hide|<b>|\[x\]: https/.test(prose), prose.slice(0, 200));
+  assert.ok(outsideFence.includes('`<details><summary>ok</summary> [x]: https://example.com/p.png <!-- hide`'));
 });

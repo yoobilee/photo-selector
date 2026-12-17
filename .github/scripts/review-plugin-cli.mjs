@@ -14,7 +14,7 @@ import { homedir, hostname as osHostname } from 'node:os';
 import { localIdentifiers, assertNoPrivacy, maskDeep, privacySummary } from './review-privacy.mjs';
 import { ledgerKey, attentionPaths, readAttentionLedger, captureJobLog, loadJobLog, buildAttentionDraft, writeNewOrSame, adminNextSteps, nodeFiles,
   requireBlocked, blockedState, jobLogSummary, interpretStoredResult, interpretationSummary, loadStoredLedger,
-  publicationState, decidePublication } from './review-attention.mjs';
+  publicationState, decidePublication, localPathView, localOnlyNotice } from './review-attention.mjs';
 
 // CLI에는 원시 오류/API 응답 대신 이 고정 안내만 출력한다.
 export function pluginPublicationFailureMessage(error) {
@@ -100,7 +100,8 @@ function readJobLog({ plugin, result, paths, files, now }) {
 
 // 차단된 결과의 관리자 검토 초안. 완료 ledger는 읽기만 하고 job 로그 사본·초안은 별도 파일에 쓴다.
 // 초안을 만들지 못해도 차단 상태(종료 코드 2)는 그대로이며 실패를 숨기지 않는다.
-function prepareAdminDraft({ paths, target, description, jobLog, files, local }) {
+// 초안 경로는 저장소 루트(실행 위치) 아래면 상대 경로로 보여 준다. 절대 경로가 필요하면 공유 금지 표시(localOnly)를 붙인다.
+function prepareAdminDraft({ paths, target, description, jobLog, files, local, cwd }) {
   try {
     const ledger = readAttentionLedger({ paths, target, implementedBy: description.meta['implemented-by'], files, ignoreLock: true });
     // 초안은 `review:attention`·`--confirm`과 같은 입력(저장된 job 로그 사본)으로 만든다. 사본을 남기지 못한 경우(조회 실패 등)도
@@ -111,8 +112,9 @@ function prepareAdminDraft({ paths, target, description, jobLog, files, local })
       blockers, ledger, jobLog: stored, local });
     const draftPath = paths.draft(draft.sha256);
     writeNewOrSame(files, draftPath, draft.body);
-    return { state: 'ready', draftPath, draftSha256: draft.sha256, draftKey: draft.key, jobLog: { status: jobLog.status, reason: jobLog.reason ?? null }, draftJobLogStatus: stored.status,
-      nextSteps: adminNextSteps({ target, draftPath }), published: false, approved: false };
+    const view = localPathView(resolve(cwd, draftPath), cwd);
+    return { state: 'ready', draftPath: view.path, draftSha256: draft.sha256, draftKey: draft.key, jobLog: { status: jobLog.status, reason: jobLog.reason ?? null }, draftJobLogStatus: stored.status,
+      nextSteps: adminNextSteps({ target, draftPath: view.path }), published: false, approved: false, ...(view.shareable ? {} : { localOnly: localOnlyNotice }) };
   } catch (error) {
     // 최종 개인정보 검사에 걸리면 게시 가능한 자료로 안내하지 않는다. 종류별 개수만 알린다.
     if (error?.code === 'review-attention-privacy') {
@@ -126,7 +128,7 @@ function prepareAdminDraft({ paths, target, description, jobLog, files, local })
 // 로컬 ledger·플러그인 파일은 위조 가능하다. workflow에서는 항상 미인증 자료로만 취급한다.
 export async function runPluginPublication({ options, gh, git, plugin, out = console.log,
   sleep = ms => new Promise(r => setTimeout(r, ms)), maxPolls = 12, now = () => new Date().toISOString(), files = nodeFiles, homeDir = homedir(),
-  hostname = osHostname() }) {
+  hostname = osHostname(), cwd = process.cwd() }) {
   // 이 기기의 홈·계정·호스트 이름. 게시 요청 전 차단 검사와 관리자 초안의 최종 검사에만 쓴다.
   const local = localIdentifiers({ homeDir, hostname });
   // 자동 게시를 위해 새 복구 기록을 만들던 --recover는 중단했다(PR #42 4차 재검증 복구 정책). GitHub 조회·lock·파일 읽기·쓰기·plugin 호출 없이
@@ -205,7 +207,7 @@ export async function runPluginPublication({ options, gh, git, plugin, out = con
     const stored = load();
     const { result, interpretation } = stored;
     const blocked = (blockers, jobLog) => {
-      const adminDraft = prepareAdminDraft({ paths, target, description: initial.state.evaluation.description, jobLog, files, local });
+      const adminDraft = prepareAdminDraft({ paths, target, description: initial.state.evaluation.description, jobLog, files, local, cwd });
       out(JSON.stringify({ ...attentionOutput(result, blockers, jobLog, homeDir, interpretation), adminDraft }, null, 2));
       return 2;
     };

@@ -3,52 +3,133 @@
 // - redactForPosting: 게시용 비식별화. 결과는 입력 글과 아래 규칙(redactionRules)만으로 정해진다. 실행 기기의 홈·계정·호스트 이름을
 //   쓰지 않으므로 어느 기기에서 다시 계산해도 같은 결과가 나온다(관리자 보고서 확인 단계가 원문에서 같은 사본을 다시 만든다).
 //   경로는 계정 이름까지를 `~`로 바꾸고 그 뒤의 위치(폴더·파일·줄 번호)는 남긴다. 이메일·계정 식별자는 자리 표시로 바꾼다.
+//   글 전체를 디코딩하지 않는다. 알려진 인코딩 표기(JSON 이스케이프·URL 인코딩·전각·HTML 엔티티)의 구분자를 직접 찾는다.
+// - 계정 이름의 끝을 확정할 수 없으면(공백 뒤 낱말이 이어지고 경로 구분자가 없음, 짝 없는 괄호) 이름 일부만 가리지 않고 같은 줄에
+//   이어지는 낱말까지 `~<account-withheld>`로 가린다(ambiguous-account). 문장 일부가 사라질 수 있지만 계정 이름 조각이 남지 않는다.
 // - 인증값·비밀값은 바꾸지 않는다. 발견되면 외부 전송을 막는다(privacyFindings → 차단). 원문에 인증값이 있다는 것 자체가 사람이 볼 사고다.
 // - privacyFindings: 게시 직전 최종 검사. 비식별화 규칙과 같은 형식 + 인증값 형식 + (선택) 이 기기의 홈 경로·계정·호스트 이름을 찾는다.
+//   원문 그대로의 글과, 알려진 인코딩(JSON \u 이스케이프·HTML 엔티티·URL 인코딩·유니코드 호환 문자)을 한 겹씩 최대 maxDecodeRounds번 푼
+//   탐지용 사본을 함께 본다. 탐지용 사본은 검사에만 쓰고 게시용 글을 바꾸지 않는다. 상한까지 풀어도 계속 바뀌는 글은 확인할 수 없어 차단한다.
 //   결과는 종류별 개수만 돌려주며, 발견한 값 자체는 어디에도 돌려주거나 출력하지 않는다.
-// - 알려진 형식만 찾는다. 형식 밖의 개인정보(다른 기기의 임의 DOMAIN\user, 문장 속 이름, 홈 밖 폴더 이름의 의미 등)는 탐지하지 못한다.
+// - 알려진 형식만 찾는다. 형식 밖의 개인정보(Users 밖 프로필 폴더, 다른 기기의 임의 DOMAIN\user, 구분자 없는 ~계정, 문장 속 이름 등)는
+//   형식만으로 탐지하지 못한다. 이 기기의 홈·계정·호스트 이름은 localIdentifiers로 따로 찾아 차단한다.
 
-export const redactionRules = 'photo-selector-redaction:v1';
+export const redactionRules = 'photo-selector-redaction:v2';
 
-// 경로 구분자: JSON 이스케이프 `\\`, JSON 이스케이프 `\/`, `\`, `/`, URL 인코딩 `%5C`·`%2F`.
-const sep = String.raw`(?:\\\\|\\\/|\\|\/|%5[Cc]|%2[Ff])`;
-const colon = String.raw`(?::|%3[Aa])`;
-// 계정 이름 글자. Windows 계정 이름에 쓸 수 없는 문자(" / \ [ ] : ; | = , + * ? < >)와 공백·따옴표·괄호에서 멈춘다.
-// URL 인코딩된 글자(%20 등)는 계정 일부로 보되 구분자(%5C·%2F)에서는 멈춘다.
-const accountChar = String.raw`(?:%(?!5[Cc]|2[Ff])[0-9A-Fa-f]{2}|[^\s%"'\x60\/\\\[\]:;|=,+*?<>(){}])`;
-const word = `${accountChar}+`;
-// Windows 계정 이름은 공백을 포함할 수 있다(예: "John Smith"). 뒤에 구분자가 올 때만 두세 낱말까지 계정으로 본다.
-const windowsAccount = `(?:${word}(?: ${word}){1,2}(?=${sep})|${word})`;
+// 경로 구분자 표기: `\\`(JSON 이스케이프), `\/`, JSON 유니코드 이스케이프 `\u005c`·`\u002f`, `\`, `/`, URL 인코딩 `%5C`·`%2F`,
+// 이중 URL 인코딩 `%255C`·`%252F`, 전각 `＼`·`／`, HTML 엔티티 `&#92;`·`&#x5c;`·`&bsol;`·`&#47;`·`&#x2f;`·`&sol;`.
+const sep = String.raw`(?:\\\\|\\\/|\\u005[Cc]|\\u002[Ff]|\\|\/|%25(?:5[Cc]|2[Ff])|%5[Cc]|%2[Ff]|\uFF3C|\uFF0F|&#(?:92|47);|&#[xX](?:5[Cc]|2[Ff]);|&(?:bsol|sol);)`;
+const colon = String.raw`(?::|%253[Aa]|%3[Aa]|\\u003[Aa]|\uFF1A|&#58;|&#[xX]3[Aa];|&colon;)`;
+
+// 계정 이름 글자. Windows 사용자 이름에 쓸 수 없는 문자(" / \ [ ] : ; | = , + * ? < >)·공백·백틱과 위 구분자 표기에서 멈춘다.
+// 작은따옴표는 글자 사이에서만, 괄호는 짝이 맞고 안에 공백이 없을 때만, `&`는 HTML 엔티티가 아닐 때만, `%XX`는 구분자 표기가 아닐 때만
+// 계정 일부로 본다. 각 글자를 읽는 방법이 하나뿐이라 역추적이 늘어나지 않는다.
+const nameChar = String.raw`(?:%(?!5[Cc]|2[Ff]|3[Aa]|25(?:5[Cc]|2[Ff]|3[Aa]))[0-9A-Fa-f]{2}|&(?!#\d+;|#[xX][0-9A-Fa-f]+;|[A-Za-z]+;)|[^\s%&"'\x60\/\\\[\]:;|=,+*?<>()\uFF3C\uFF0F\uFF1A])`;
+const nameUnit = String.raw`(?:${nameChar}|'(?=${nameChar})|\((?:${nameChar}|'(?=${nameChar}))*\))`;
+// 낱말: 끝이 마침표가 아니고(Windows 폴더 이름은 마침표로 끝날 수 없음, 문장 끝 마침표는 남김), 바로 뒤에 이름 글자가 이어지지 않는다.
+const word = String.raw`(?:${nameUnit})+(?<!\.)(?=\.*(?!${nameUnit}))`;
+// 기본 이름 PC·Azure AD·Microsoft 계정의 도메인 머리.
+const domainName = String.raw`(?:(?:DESKTOP|LAPTOP|WIN|PC)-[A-Za-z0-9]{3,15}|AzureAD|MicrosoftAccount)`;
+// 다음 낱말의 시작: 글자·숫자·여는 괄호(짝이 맞는 `(2)` 같은 낱말) 또는 문장 부호가 아닌 비ASCII 글자이고, 다른 경로의 드라이브(`C:`)·file URI·도메인 계정 머리가 아니다
+// (뒤 계정의 머리를 앞 계정 이름에 붙여 가리면 뒤 계정 이름이 남는다).
+const nameStart = String.raw`(?=[A-Za-z0-9(]|[^\x00-\x7F\u2000-\u206F\u3000-\u303F\uFE30-\uFE6F\uFF00-\uFF65])(?![A-Za-z]${colon})(?!file${colon})(?!${domainName}(?![A-Za-z0-9]))`;
+// Windows 계정 이름(끝이 확정되는 경우만):
+// 1) 한 칸씩 띄운 여러 낱말 바로 뒤에 경로 구분자나 경로를 닫는 따옴표·백틱이 온다(`John Smith\repo`, `Anna Maria de Souza/x`,
+//    `'C:\Users\John Smith'`). 그 앞까지 전부 계정으로 본다.
+// 2) 낱말 하나 뒤에 같은 줄의 다음 낱말이나 짝 없는 괄호가 오지 않는다(문장 끝·문장 부호·따옴표·줄 끝·다른 경로).
+const account = String.raw`(?:${word}(?: ${nameStart}${word})*(?=${sep}|["'\x60])|${word}(?![ \t]+${nameStart}${nameUnit}|\())`;
+// 끝을 확정할 수 없는 계정 이름: 낱말 뒤에 공백과 다음 낱말 또는 짝 없는 괄호가 이어진다. 같은 줄에 이어지는 낱말까지 가린다.
+const ambiguousAccount = String.raw`${word}(?:[ \t]+${nameStart}${word}|\((?:${nameChar}|')*)+`;
+
 const usersRoot = '(?:Users|Documents and Settings)';
 // file URI(file:///C:/…, file://localhost/…)와 Windows 긴 경로 접두(\\?\, \\.\, JSON 이스케이프 포함).
 const fileUri = String.raw`(?:file:(?:\/\/[^\/\s]*)?\/*)`;
 const longPrefix = String.raw`(?:(?:\\\\\\\\|\\\\)[?.](?:\\\\|\\))`;
 // POSIX 경로 시작: 단어·경로 문자 뒤(src/home/… 같은 상대 경로)가 아니어야 한다. JSON 이스케이프 줄바꿈(\n·\t·\r) 뒤는 허용한다.
 const start = String.raw`(?:(?<![A-Za-z0-9_.~\-\\\/%])|(?<=\\[ntr]))`;
+// 드라이브 문자는 다른 글자 바로 뒤가 아니어야 한다(file:///Users/…의 `e:` 오인 방지). JSON 이스케이프 줄바꿈 뒤는 허용한다.
+const driveStart = String.raw`(?:(?<![A-Za-z])|(?<=\\[ntr]))[A-Za-z]${colon}`;
 const pathEnd = String.raw`(?=${sep}|[\s"'\x60)\]>,;:.]|$)`;
+// UNC 호스트·공유·배포판 이름 한 칸.
+const segment = String.raw`[^\s"'\x60\/\\%&\uFF3C\uFF0F]+`;
+const uncStart = String.raw`(?:\\\\\\\\|\\\\|\/\/)`;
+const wslHost = String.raw`wsl(?:\$|%24|\.localhost)`;
+const domainPrefix = String.raw`${start}${domainName}(?:\\\\|\\u005[Cc]|\\|%5[Cc]|\uFF3C|&#92;|&#[xX]5[Cc];|&bsol;)`;
 
 const rule = (kind, source, replacement, flags = 'gi') => ({ kind, pattern: new RegExp(source, flags), replacement });
+// Windows 사용자 폴더 규칙 한 쌍: 끝이 확정되는 계정은 `~`, 확정할 수 없는 계정은 이어지는 낱말까지 `~<account-withheld>`.
+const windowsHome = (kind, prefix) => [
+  rule(kind, `${prefix}${account}`, '~'),
+  rule('ambiguous-account', `${prefix}${ambiguousAccount}`, '~<account-withheld>'),
+];
 const personalRules = [
   // WSL UNC: \\wsl$\<배포판>\home\<계정>, \\wsl.localhost\…, //wsl.localhost/…, 그 아래 /root·/mnt/<드라이브>/Users/<계정>.
-  rule('wsl-path', String.raw`${start}(?:\\\\\\\\|\\\\|\/\/)wsl(?:\$|%24|\.localhost)${sep}+[^\s"'\x60\/\\%]+${sep}+`
-    + String.raw`(?:home${sep}+${word}|root${pathEnd}|mnt${sep}+[a-z]${sep}+${usersRoot}${sep}+${windowsAccount})`, '~'),
-  // Windows 드라이브 사용자 경로: C:\Users\<계정>, C:/Users/<계정>, 혼합·대소문자, JSON 이스케이프, file URI, \\?\ 접두, URL 인코딩.
-  // 드라이브 문자는 다른 글자 바로 뒤가 아니어야 한다(file:///Users/…의 `e:` 오인 방지). JSON 이스케이프 줄바꿈 뒤는 허용한다.
-  rule('user-path', String.raw`(?:${fileUri}|${longPrefix})?(?:(?<![A-Za-z])|(?<=\\[ntr]))[A-Za-z]${colon}${sep}+${usersRoot}${sep}+${windowsAccount}`, '~'),
-  // WSL 마운트: /mnt/c/Users/<계정>.
-  rule('wsl-path', String.raw`${start}(?:${fileUri})?${sep}+mnt${sep}+[a-z]${sep}+${usersRoot}${sep}+${windowsAccount}`, '~'),
-  // POSIX 홈: /home/<계정>, /Users/<계정>(macOS·드라이브 없는 Windows), /var/home/<계정>, /root. file URI 포함.
-  rule('user-path', String.raw`${start}(?:file:(?:\/\/[^\/\s]*)?)?${sep}+(?:home|Users|var${sep}+home)${sep}+${word}`, '~'),
+  // Linux 계정 이름에는 공백이 없으므로 home 아래는 낱말 하나다.
+  rule('wsl-path', String.raw`${start}${uncStart}${wslHost}${sep}+${segment}${sep}+home${sep}+${word}`, '~'),
+  ...windowsHome('wsl-path', String.raw`${start}${uncStart}${wslHost}${sep}+${segment}${sep}+mnt${sep}+[a-z]${sep}+${usersRoot}${sep}+`),
+  rule('wsl-path', String.raw`${start}${uncStart}${wslHost}${sep}+${segment}${sep}+root${pathEnd}`, '~'),
+  // Windows 드라이브 사용자 경로: C:\Users\<계정>, C:/Users/<계정>, 혼합·대소문자, JSON 이스케이프, file URI, \\?\ 접두, 인코딩 표기.
+  ...windowsHome('user-path', String.raw`(?:${fileUri}|${longPrefix})?${driveStart}${sep}+${usersRoot}${sep}+`),
+  // 일반 UNC 공유 아래 사용자 폴더: \\<호스트>\<공유>\Users\<계정>(공유 3단계까지). 호스트·공유 이름도 함께 가린다. URL(https://)은 제외한다.
+  ...windowsHome('unc-path', String.raw`(?<![A-Za-z0-9_.~\-\\\/%:])${uncStart}(?!${wslHost})${segment}(?:${sep}+${segment}){0,3}?${sep}+${usersRoot}${sep}+`),
+  // WSL 마운트 /mnt/c/Users/<계정>.
+  ...windowsHome('wsl-path', String.raw`${start}(?:${fileUri})?${sep}+mnt${sep}+[a-z]${sep}+${usersRoot}${sep}+`),
+  // Git Bash·Cygwin 드라이브 /c/Users/<계정>, /cygdrive/c/Users/<계정>, macOS 다른 볼륨 /Volumes/<볼륨>/Users/<계정>.
+  ...windowsHome('user-path', String.raw`${start}(?:${sep}+cygdrive)?${sep}+[a-z]${sep}+${usersRoot}${sep}+`),
+  ...windowsHome('user-path', String.raw`${start}${sep}+Volumes${sep}+[^\n\r"'\x60\/\\]{1,64}?${sep}+${usersRoot}${sep}+`),
+  // 드라이브 없는 /Users/<계정>(macOS·Windows 루트 기준 경로). 공백 있는 Windows 이름일 수 있어 같은 규칙을 쓴다.
+  ...windowsHome('user-path', String.raw`${start}(?:file:(?:\/\/[^\/\s]*)?)?${sep}+Users${sep}+`),
+  // POSIX 홈: /home/<계정>, /var/home/<계정>, /export/home/<계정>, /usr/home/<계정>, /root. file URI 포함. 계정 이름은 낱말 하나다.
+  rule('user-path', String.raw`${start}(?:file:(?:\/\/[^\/\s]*)?)?${sep}+(?:(?:var|export|usr)${sep}+)?home${sep}+${word}`, '~'),
   rule('user-path', String.raw`${start}(?:file:(?:\/\/[^\/\s]*)?)?${sep}+root${pathEnd}`, '~'),
+  // 셸의 다른 사용자 홈 표기: ~<계정>/… (뒤에 경로 구분자가 올 때만. 구분자 없는 `~이름`은 근사값 표기와 구분할 수 없음).
+  rule('user-path', String.raw`(?<![A-Za-z0-9_.~\-\\\/%])~(?=[A-Za-z_])[A-Za-z0-9_.\-]*[A-Za-z0-9_\-](?=${sep})`, '~'),
   // 기본 이름 PC·Azure AD·Microsoft 계정의 DOMAIN\user. 임의의 도메인 이름은 형식만으로 구분할 수 없다(남은 한계).
-  rule('domain-account', String.raw`${start}(?:(?:DESKTOP|LAPTOP|WIN|PC)-[A-Za-z0-9]{3,15}|AzureAD|MicrosoftAccount)(?:\\\\|\\|%5[Cc])${word}`, '<domain-account>'),
-  rule('email', String.raw`(?:(?<![A-Za-z0-9._%+\-])|(?<=\\[ntr]))[A-Za-z0-9._%+\-]+(?:@|%40)[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}(?![A-Za-z0-9\-])`, '<email>'),
+  rule('domain-account', `${domainPrefix}${account}`, '<domain-account>'),
+  rule('ambiguous-account', `${domainPrefix}${ambiguousAccount}`, '<domain-account>'),
+  // 이메일. SSH Git 주소(git@github.com:owner/repo, ssh://git@host/…)의 서비스 계정 `git`은 개인 이메일이 아니므로 남긴다.
+  // 그 밖의 `이름@호스트`는 이메일로 본다(`git@회사.com: 문장`처럼 콜론 뒤가 공백이면 이메일).
+  rule('email', String.raw`(?:(?<![A-Za-z0-9._%+\-])|(?<=\\[ntr]))(?!git(?:@|%40)[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(?::(?![\s\/])|\/))`
+    + String.raw`[A-Za-z0-9._%+\-]+(?:@|%40)[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}(?![A-Za-z0-9\-])`, '<email>'),
   // 계정 식별자: user_id·account_id·org_id 등의 값(숫자를 포함한 4자 이상), OpenAI 형식 user-/org-/acct-/proj- 식별자.
   rule('account-id', String.raw`\b((?:creator_)?(?:user|account|org|organization)_?id)(\s*["']?\s*[:=]\s*["']?)(?=[A-Za-z_\-]*\d)[A-Za-z0-9_\-]{4,}`,
     (_match, key, middle) => `${key}${middle}<account-id>`),
   rule('account-id', String.raw`\b(?:user|org|acct|proj)-[A-Za-z0-9]{20,}\b`, '<account-id>'),
 ];
-// 인증값·비밀값. 비식별화하지 않고 차단한다.
+
+// 인증값·비밀값. 비식별화하지 않고 차단한다. 개인 키는 머리(BEGIN)·끝(END) 줄과 PuTTY 키 파일 머리를 찾는다.
+const privateKeyMark = String.raw`-----(?:BEGIN|END) (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|PuTTY-User-Key-File-\d+:`;
+const privateKeyMarks = new RegExp(privateKeyMark, 'g');
+// 같은 종류의 BEGIN~END 블록(여러 줄, CRLF·LF, JSON 이스케이프 줄바꿈 포함)을 찾는다. 한 블록은 최대 32,768자다.
+// 정규식 역추적 대신 표시 목록을 한 번 훑는다(BEGIN이 많아도 글 길이에 비례). blocks는 [시작, 끝) 범위, dangling은 블록 밖에 남은
+// 표시(begin·end)의 순서다. PuTTY 키 파일 머리는 끝 표시가 없어 항상 dangling이다.
+const keyMarkParts = /-----(BEGIN|END) ((?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?)-----|PuTTY-User-Key-File-\d+:/g;
+const maxKeyBlockChars = 32_768;
+function scanPrivateKeys(text) {
+  const marks = [...String(text).matchAll(keyMarkParts)].map(match => ({ at: match.index, end: match.index + match[0].length,
+    kind: match[1] === 'END' ? 'end' : 'begin', label: match[2] ?? null }));
+  const blocks = [];
+  const dangling = [];
+  for (let index = 0; index < marks.length; index++) {
+    const mark = marks[index];
+    let close = -1;
+    if (mark.kind === 'begin' && mark.label) {
+      for (let next = index + 1; next < marks.length && marks[next].at - mark.end <= maxKeyBlockChars; next++) {
+        if (marks[next].kind === 'end' && marks[next].label === mark.label) { close = next; break; }
+      }
+    }
+    if (close < 0) { dangling.push(mark.kind); continue; }
+    blocks.push([mark.at, marks[close].end]);
+    index = close;
+  }
+  return { blocks, dangling };
+}
+const replaceKeyBlocks = (text, blocks, replacement) => {
+  let value = '';
+  let from = 0;
+  for (const [at, end] of blocks) { value += text.slice(from, at) + replacement; from = end; }
+  return value + text.slice(from);
+};
 const secretRules = [
   ['github-token', /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g],
   ['api-key', /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}/g],
@@ -56,11 +137,12 @@ const secretRules = [
   ['npm-token', /\bnpm_[A-Za-z0-9]{36}\b/g],
   ['slack-token', /\bxox[abprs]-[A-Za-z0-9-]{10,}/g],
   ['aws-key', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g],
-  ['private-key', /-----BEGIN [A-Z ]*PRIVATE KEY-----/g],
+  ['private-key', privateKeyMarks],
   ['bearer-token', /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*/gi],
   ['basic-auth', /\bAuthorization\s*[:=]\s*["']?Basic\s+[A-Za-z0-9+/]{8,}={0,2}/gi],
   ['jwt', /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g],
-  ['url-credential', /\b[a-z][a-z0-9+.-]*:\/\/[^\s\/:@"'`]+:[^\s\/@"'`]+@/gi],
+  // URL scheme은 32자까지만 본다(긴 `a.a.a…` 글에서 위치마다 끝까지 읽는 제곱 시간 방지).
+  ['url-credential', /\b[a-z][a-z0-9+.-]{0,31}:\/\/[^\s\/:@"'`]+:[^\s\/@"'`]+@/gi],
 ];
 
 const countMatches = (text, pattern) => {
@@ -68,6 +150,7 @@ const countMatches = (text, pattern) => {
   return [...text.matchAll(pattern)].length;
 };
 const addCount = (counts, kind, amount) => { if (amount) counts[kind] = (counts[kind] ?? 0) + amount; };
+const mergeMax = (counts, found) => { for (const [kind, amount] of Object.entries(found)) counts[kind] = Math.max(counts[kind] ?? 0, amount); };
 
 // 게시용 비식별화. 같은 입력은 항상 같은 결과이며, 결과를 다시 넣어도 바뀌지 않는다(멱등).
 export function redactForPosting(text) {
@@ -82,13 +165,40 @@ export function redactForPosting(text) {
   return { text: value, counts, rules: redactionRules };
 }
 
+// 탐지용 사본. 알려진 인코딩을 한 번에 한 겹씩 푼다(JSON \uXXXX, HTML 숫자·일부 이름 엔티티, URL %XX, 유니코드 NFKC 정규화).
+// 최대 maxDecodeRounds번까지만 풀고, 그래도 계속 바뀌면 exceeded로 알린다(검사 쪽에서 `encoding-depth`로 차단). 게시용 글에는 쓰지 않는다.
+export const maxDecodeRounds = 3;
+const namedEntities = new Map(Object.entries({ bsol: '\\', sol: '/', colon: ':', commat: '@', period: '.', lowbar: '_', amp: '&', lt: '<', gt: '>',
+  quot: '"', apos: "'", tilde: '~', lpar: '(', rpar: ')', num: '#', percnt: '%', verbar: '|', hyphen: '-', dash: '-', nbsp: ' ' }));
+const fromCode = (value, fallback) => Number.isInteger(value) && value >= 0 && value <= 0x10FFFF ? String.fromCodePoint(value) : fallback;
+function decodeOnce(text) {
+  return text
+    .replace(/\\u([0-9A-Fa-f]{4})/g, (_match, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&#(\d{1,7});/g, (match, digits) => fromCode(Number(digits), match))
+    .replace(/&#[xX]([0-9A-Fa-f]{1,6});/g, (match, hex) => fromCode(parseInt(hex, 16), match))
+    .replace(/&([A-Za-z]+);/g, (match, name) => namedEntities.get(name.toLowerCase()) ?? match)
+    .replace(/%([0-9A-Fa-f]{2})/g, (_match, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .normalize('NFKC');
+}
+export function detectionViews(text) {
+  const views = [String(text)];
+  for (let round = 0; round < maxDecodeRounds; round++) {
+    const next = decodeOnce(views.at(-1));
+    if (next === views.at(-1)) return { views, exceeded: false };
+    views.push(next);
+  }
+  return { views, exceeded: decodeOnce(views.at(-1)) !== views.at(-1) };
+}
+
 // 이 기기의 홈 경로·계정·호스트 이름. 검사(차단)에만 쓰고 비식별화 결과에는 쓰지 않는다.
 // 계정·호스트 이름은 4자 이상이고 흔한 이름이 아닐 때만 낱말 단위로 찾는다(흔한 낱말 오탐 방지).
+// 공백으로 나뉜 여러 낱말 계정(Windows)은 낱말마다도 찾는다(이름 조각만 남아도 차단). 하이픈·마침표로 나누지 않는다(흔한 낱말 오탐 방지).
 const genericNames = new Set(['user', 'users', 'admin', 'administrator', 'test', 'guest', 'owner', 'runner', 'ubuntu', 'root', 'default', 'public',
   'home', 'developer', 'codex', 'node', 'vscode', 'local', 'localhost', 'desktop', 'laptop', 'computer', 'docker', 'build', 'github', 'runneradmin']);
 const escapeRegex = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // 낱말 시작: 영숫자 뒤가 아니거나, URL 인코딩된 구분자(%5C 등) 바로 뒤다.
 const wordStart = String.raw`(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2}))`;
+const usableName = name => name.length >= 4 && !genericNames.has(name.toLowerCase());
 export function localIdentifiers({ homeDir = null, hostname = null } = {}) {
   const items = [];
   if (typeof homeDir === 'string' && homeDir.length >= 3) {
@@ -96,51 +206,65 @@ export function localIdentifiers({ homeDir = null, hostname = null } = {}) {
     for (const form of new Set([homeDir, slash, homeDir.replace(/\\/g, '\\\\'), encodeURIComponent(homeDir), encodeURIComponent(slash)])) {
       items.push(['local-home', new RegExp(escapeRegex(form), 'gi')]);
     }
-    const account = homeDir.split(/[\\/]+/).filter(Boolean).at(-1) ?? '';
-    if (account.length >= 4 && !genericNames.has(account.toLowerCase())) {
-      items.push(['local-account', new RegExp(`${wordStart}${escapeRegex(account)}(?![A-Za-z0-9])`, 'gi')]);
+    const name = homeDir.split(/[\\/]+/).filter(Boolean).at(-1) ?? '';
+    for (const part of new Set([name, ...name.split(/\s+/)].filter(usableName))) {
+      items.push(['local-account', new RegExp(`${wordStart}${escapeRegex(part)}(?![A-Za-z0-9])`, 'gi')]);
     }
   }
-  if (typeof hostname === 'string' && hostname.length >= 4 && !genericNames.has(hostname.toLowerCase())) {
+  if (typeof hostname === 'string' && usableName(hostname)) {
     items.push(['local-host', new RegExp(`${wordStart}${escapeRegex(hostname)}(?![A-Za-z0-9])`, 'gi')]);
   }
   return items;
 }
 
-// 인증값만 찾는다. 비식별화 규칙이 인증값 일부를 다른 자리 표시로 바꿀 수 있으므로(예: URL 인증 정보 안의 `@`), 게시 자료는
-// 비식별화 전 원문에도 이 검사를 한다.
-export function secretFindings(text) {
-  const value = String(text);
+// 개인 키 개수: 완성된 블록은 1개로, 블록 밖에 남은 머리·끝 줄은 각각 1개로 센다.
+const privateKeyCount = value => {
+  const { blocks, dangling } = scanPrivateKeys(value);
+  return blocks.length + dangling.length;
+};
+const rawSecretCounts = value => {
   const counts = {};
-  for (const [kind, pattern] of secretRules) addCount(counts, kind, countMatches(value, pattern));
+  for (const [kind, pattern] of secretRules) addCount(counts, kind, kind === 'private-key' ? privateKeyCount(value) : countMatches(value, pattern));
+  return counts;
+};
+
+// 인증값만 찾는다(원문과 탐지용 사본). 비식별화 규칙이 인증값 일부를 다른 자리 표시로 바꿀 수 있으므로(예: URL 인증 정보 안의 `@`),
+// 게시 자료는 비식별화 전 원문에도 이 검사를 한다.
+export function secretFindings(text) {
+  const { views, exceeded } = detectionViews(text);
+  const counts = {};
+  for (const view of views) mergeMax(counts, rawSecretCounts(view));
+  if (exceeded) counts['encoding-depth'] = 1;
   return counts;
 }
 
 // 최종 검사. 종류별 개수만 돌려준다(빈 객체면 통과). 찾은 값은 돌려주지 않는다.
 export function privacyFindings(text, { local = [] } = {}) {
-  const value = String(text);
+  const { views, exceeded } = detectionViews(text);
   const counts = {};
-  for (const [kind, pattern] of secretRules) addCount(counts, kind, countMatches(value, pattern));
-  // 개인정보 형식은 비식별화와 같은 순서로 세어 같은 글을 두 규칙이 겹쳐 세지 않게 한다(비식별화가 바꿀 개수 = 검출 개수).
-  for (const [kind, amount] of Object.entries(redactForPosting(value).counts)) addCount(counts, kind, amount);
-  for (const [kind, pattern] of local) addCount(counts, kind, countMatches(value, pattern));
+  for (const view of views) {
+    const found = rawSecretCounts(view);
+    // 개인정보 형식은 비식별화와 같은 순서로 세어 같은 글을 두 규칙이 겹쳐 세지 않게 한다(비식별화가 바꿀 개수 = 검출 개수).
+    for (const [kind, amount] of Object.entries(redactForPosting(view).counts)) addCount(found, kind, amount);
+    for (const [kind, pattern] of local) addCount(found, kind, countMatches(view, pattern));
+    mergeMax(counts, found);
+  }
+  if (exceeded) counts['encoding-depth'] = 1;
   return counts;
 }
 
 // 객체 전체(키·값)와 직렬화된 JSON을 함께 검사한다. dispatch 요청처럼 실제로 보내는 바이트와 그 안의 각 문자열을 모두 본다.
 // 같은 종류는 더 큰 개수를 쓴다(직렬화 이스케이프로 형식이 달라져도 놓치지 않게).
+const collectStrings = (value, list = []) => {
+  if (typeof value === 'string') list.push(value);
+  else if (Array.isArray(value)) for (const item of value) collectStrings(item, list);
+  else if (value && typeof value === 'object') for (const [key, child] of Object.entries(value)) { list.push(key); collectStrings(child, list); }
+  return list;
+};
 export function privacyFindingsDeep(value, options = {}) {
   const counts = {};
-  const merge = found => { for (const [kind, amount] of Object.entries(found)) counts[kind] = Math.max(counts[kind] ?? 0, amount); };
-  const strings = [];
-  const walk = item => {
-    if (typeof item === 'string') strings.push(item);
-    else if (Array.isArray(item)) item.forEach(walk);
-    else if (item && typeof item === 'object') for (const [key, child] of Object.entries(item)) { strings.push(key); walk(child); }
-  };
-  walk(value);
-  merge(privacyFindings(strings.join('\n'), options));
-  merge(privacyFindings(typeof value === 'string' ? value : JSON.stringify(value) ?? '', options));
+  mergeMax(counts, privacyFindings(collectStrings(value).join('\n'), options));
+  mergeMax(counts, privacyFindings(typeof value === 'string' ? value : JSON.stringify(value) ?? '', options));
   return counts;
 }
 
@@ -157,15 +281,72 @@ export function assertNoPrivacy(value, options = {}, code = 'review-privacy-bloc
   if (privacyKinds(counts).length) throw privacyError(counts, code);
 }
 
-// 로컬 화면 출력용. 인증값을 먼저 `<secret:종류>`로 가린 뒤 게시용 비식별화를 한다(진단 출력에도 발견한 값을 그대로 쓰지 않음).
+// ---- 로컬 화면 출력(진단) -----------------------------------------------------------------------------------------------
+// 인증값을 먼저 가린 뒤 게시용 비식별화를 한다(진단 출력에도 발견한 값을 그대로 쓰지 않음).
+// 개인 키는 BEGIN부터 같은 종류의 END까지 블록 전체를 `<secret:private-key>`로 바꾼다. END 없는 BEGIN, BEGIN 없는 END처럼 범위를 확정할 수
+// 없는 조각이 남거나, 가린 뒤에도 인증값 형식(인코딩된 형식 포함)이 남으면 그 글 전체를 표시하지 않는다.
+export const withheldText = kinds => `[출력 생략: 인증값 형식(${kinds.join(', ')})이 있어 이 글 전체를 표시하지 않음]`;
+const danglingKeyMarks = text => scanPrivateKeys(text).dangling;
 export function maskForDisplay(text) {
-  let value = String(text);
+  const original = String(text);
+  const keys = scanPrivateKeys(original);
+  if (keys.dangling.length) return withheldText(['private-key']);
+  let value = replaceKeyBlocks(original, keys.blocks, '<secret:private-key>');
   for (const [kind, pattern] of secretRules) value = value.replace(pattern, `<secret:${kind}>`);
+  const left = privacyKinds(secretFindings(value));
+  if (left.length) return withheldText(left);
   return redactForPosting(value).text;
 }
-export function maskDeep(value) {
-  if (typeof value === 'string') return maskForDisplay(value);
-  if (Array.isArray(value)) return value.map(maskDeep);
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, maskDeep(child)]));
-  return value;
+
+// 키 본문처럼 보이는 글(대문자·소문자·숫자 또는 +/가 섞인 40자 이상 base64 연속). 출력 자료 어딘가에 개인 키 표시가 있을 때만 쓴다.
+const keyMaterial = text => [...String(text).matchAll(/[A-Za-z0-9+/]{40,}/g)].some(([run]) => /[A-Z]/.test(run) && /[a-z]/.test(run) && /[0-9+/]/.test(run));
+// 객체 전체를 화면 출력용으로 가린다. 값과 키를 모두 가린다(가린 키가 겹치면 번호를 붙여 값을 잃지 않음).
+// - 개인 키가 배열 원소 여러 개에 걸치면(줄 단위 발췌·명령 목록) BEGIN 원소부터 END 원소까지, END가 없으면 배열 끝까지 원소 전체를 가린다.
+//   앞선 BEGIN 없이 END가 나오면 그 앞 원소도 모두 가린다(본문이 앞 원소에 있을 수 있음).
+// - 출력 자료(또는 context로 넘긴 원문)에 개인 키 표시가 하나라도 있으면 키 본문처럼 보이는 글도 가린다.
+export function maskDeep(value, { context = [] } = {}) {
+  const keyContext = [...collectStrings(value), ...context.map(String)].some(text => Boolean(secretFindings(text)['private-key']));
+  const maskKey = (target, key) => {
+    const base = maskForDisplay(key);
+    let name = base;
+    for (let index = 2; Object.hasOwn(target, name); index++) name = `${base}#${index}`;
+    return name;
+  };
+  const withholdAll = item => {
+    if (typeof item === 'string') return withheldText(['private-key']);
+    if (Array.isArray(item)) return item.map(withholdAll);
+    if (item && typeof item === 'object') {
+      const masked = {};
+      for (const [key, child] of Object.entries(item)) masked[maskKey(masked, key)] = withholdAll(child);
+      return masked;
+    }
+    return item;
+  };
+  const walk = item => {
+    if (typeof item === 'string') {
+      const masked = maskForDisplay(item);
+      return keyContext && keyMaterial(masked) ? withheldText(['private-key']) : masked;
+    }
+    if (Array.isArray(item)) {
+      const hidden = item.map(() => false);
+      let open = false;
+      item.forEach((element, index) => {
+        const marks = collectStrings(element).flatMap(danglingKeyMarks);
+        if (open || marks.length) hidden[index] = true;
+        for (const mark of marks) {
+          if (mark === 'begin') open = true;
+          else if (open) open = false;
+          else hidden.fill(true, 0, index);
+        }
+      });
+      return item.map((element, index) => hidden[index] ? withholdAll(element) : walk(element));
+    }
+    if (item && typeof item === 'object') {
+      const masked = {};
+      for (const [key, child] of Object.entries(item)) masked[maskKey(masked, key)] = walk(child);
+      return masked;
+    }
+    return item;
+  };
+  return walk(value);
 }

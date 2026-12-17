@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename } from 'node:path';
+import { basename, isAbsolute, relative, sep as pathSep } from 'node:path';
 import { canonical, same, validatePluginResult, localReportsForTarget, verifyEvidenceCi, pluginResultVersion } from './review-evidence-source.mjs';
 import { decide, isReportBody, normalizeNewlines, parseConfirmation, reportHash, sha256 } from './review-gate-core.mjs';
 import { permissionReader } from './review-gate.mjs';
@@ -533,7 +533,7 @@ function uncertainties({ result, jobLog, interpretation, recovered, legacy }) {
   for (const item of failures) {
     const from = `(출처: ${sourcesText(item.sources, recovered)})`;
     items.push(item.cause
-      ? `${code(item.name)} 실패${from}의 환경 원인("${cell(item.cause.text)}")은 리뷰어의 주장이며 확인되지 않았습니다.`
+      ? `${code(item.name)} 실패${from}의 환경 원인(${code(item.cause.text)})은 리뷰어의 주장이며 확인되지 않았습니다.`
       : `${code(item.name)} 실패${from}는 원인이 밝혀지지 않아 코드 결함 가능성을 배제할 수 없습니다.`);
   }
   if (jobLog.status !== 'captured') items.push(`job 실행 기록 확인 불가: ${jobLog.reason}`);
@@ -546,7 +546,7 @@ function uncertainties({ result, jobLog, interpretation, recovered, legacy }) {
     if (jobLog.ambiguous.length) items.push(`리뷰어 글 블록 시작 이후 명령 형식의 줄 ${jobLog.ambiguous.length}건은 실제 실행인지 리뷰어가 쓴 글인지 구분할 수 없어 실행 기록으로 세지 않았습니다.`);
   }
   const notPassed = ledgerChecks(result).filter(item => item.status !== 'passed');
-  if (notPassed.length) items.push(`리뷰 완료 시점(ledger 기록)의 원격 CI가 성공 상태가 아니었습니다: ${notPassed.map(item => `${item.name}=${item.status}`).join(', ')}. 현재 HEAD의 필수 CI는 \`--confirm\`에서 다시 확인합니다.`);
+  if (notPassed.length) items.push(`리뷰 완료 시점(ledger 기록)의 원격 CI가 성공 상태가 아니었습니다: ${notPassed.map(item => code(`${item.name}=${item.status}`)).join(', ')}. 현재 HEAD의 필수 CI는 \`--confirm\`에서 다시 확인합니다.`);
   items.push('native plugin은 명령별 검사 결과를 구조화해 제공하지 않으며, 리뷰 원문이 실행한 모든 명령을 나열한다는 보장이 없습니다.');
   items.push('로컬 ledger·job 로그는 같은 기기의 사용자·Agent가 바꿀 수 있는 미인증 자료입니다. 실제 실행과 독립성은 관리자가 확인합니다.');
   items.push('원격 CI 결과는 별도 환경의 검증이며 리뷰어 로컬 검사 실패를 통과로 바꾸는 근거가 아닙니다.');
@@ -557,11 +557,18 @@ function uncertainties({ result, jobLog, interpretation, recovered, legacy }) {
 const ledgerChecks = result => Array.isArray(result.checks) ? result.checks : [];
 
 // 관리자 검토 초안. 게이트가 읽는 관리자 보고서 형식(제목·대상 SHA)을 따른다.
-// GitHub 댓글 본문 상한(65,536자)보다 여유 있게 제한한다. 넘으면 명령 목록을 생략하고 원문 사본은 유지한다(PR #37 리뷰 지적).
+// 크기(Issue #49 후속): GitHub 댓글 본문 상한 65,536자를 UTF-8 바이트로 보수적으로 적용한다(한글·이모지도 바이트로 세므로 글자 수·UTF-16
+// 단위 어느 쪽으로 세어도 넘지 않음). 초안은 관리자 판단 영역 상한(maxJudgementBytes)을 뺀 크기까지만 만든다. 넘으면 명령 목록을 생략하고
+// 원문 사본·지적은 자르지 않는다. 그래도 넘으면 만들지 않는다(PR #37 리뷰 지적).
+// 근거 영역에 들어가는 리뷰어 글·job 로그·기록 값은 모두 코드 표기(인라인 코드·물결 코드 블록) 안에 둔다. 리뷰어 글이 HTML·Markdown으로
+// 해석되어 근거 영역을 숨기거나 다른 뜻으로 보이게 하지 않는다.
 // 게시용 초안(Issue #49): 원문을 그대로 싣지 않는다. 부록은 redactForPosting 사본이고, 나머지 근거 영역의 리뷰어·job 로그 글도 같은 규칙으로
 // 비식별화한다. 결과는 ledger·job 로그 사본·PR 정보만으로 정해지며 실행 기기·시각에 따라 달라지지 않는다(`--confirm`이 다시 만들어 대조).
 // 관리자가 바꿀 수 있는 곳은 관리자 판단 영역(judgementStart~judgementEnd) 하나다. 마지막에 전체 개인정보·인증값 검사를 하고, 걸리면 만들지 않는다.
-export const maxDraftChars = 60_000;
+export const maxCommentBytes = 65_536;
+export const maxJudgementBytes = 12_000;
+export const maxDraftBytes = maxCommentBytes - maxJudgementBytes;
+const utf8Bytes = text => Buffer.byteLength(text, 'utf8');
 export const judgementStart = '<!-- photo-selector-admin-judgement:start -->';
 export const judgementEnd = '<!-- photo-selector-admin-judgement:end -->';
 const judgementTag = 'photo-selector-admin-judgement';
@@ -590,10 +597,10 @@ export function buildAttentionDraft(input, listLimit = maxListedCommands) {
     '- 독립 리뷰어: Codex (native 플러그인)', `- 위험도: ${risk}`,
     `- Base SHA: \`${target.base}\``, `- Head SHA: \`${target.head}\``,
     `- Fingerprint: \`${target.fingerprint}\``, `- 정책 SHA: \`${target.policySha}\``,
-    `- Codex job: \`${result.source.jobId}\` (thread \`${result.source.threadId}\`, turn \`${result.source.turnId}\`)`,
-    `- 리뷰 시작·완료: ${result.source.startedAt} → ${result.source.completedAt}`,
-    `- 리뷰 원문 SHA-256: \`${result.source.outputHash}\` (ledger 기록값과 재계산 일치)`,
-    `- 로컬 ledger: \`${basename(ledger.path)}\` (SHA-256 \`${ledger.ledgerHash}\`, 상태 completed, 게시 요청 기록 없음${ledger.recovered ? `, 복구 기록(복구 시 ${parserLabel(ledger.storedParserVersion)})` : ''})`,
+    `- Codex job: ${code(result.source.jobId)} (thread ${code(result.source.threadId)}, turn ${code(result.source.turnId)})`,
+    `- 리뷰 시작·완료: ${code(result.source.startedAt)} → ${code(result.source.completedAt)}`,
+    `- 리뷰 원문 SHA-256: ${code(result.source.outputHash)} (ledger 기록값과 재계산 일치)`,
+    `- 로컬 ledger: ${code(basename(ledger.path))} (SHA-256 ${code(ledger.ledgerHash)}, 상태 completed, 게시 요청 기록 없음${ledger.recovered ? `, 복구 기록(복구 시 ${parserLabel(ledger.storedParserVersion)})` : ''})`,
     ...(legacy.length ? [`- 기록 구분: 구형 기록, 관리자 검토 전용(${legacy.map(reason => legacyReasonText(reason, ledger)).join(', ')})`] : []),
     '', '## 1. 자동 게시 차단 사유', '', `- 상태: \`${state}\``, '- 차단 항목:',
     ...blockers.map(item => `  - ${blockerText[item] ?? code(item)}`),
@@ -620,7 +627,7 @@ export function buildAttentionDraft(input, listLimit = maxListedCommands) {
       : `- 기록된 unknown은 ${recorded.map(item => `${recordName(item.record, recovered)} ${item.unknown}건`).join(', ')}입니다. 가장 큰 ${interpretation.recordedUnknownMax}건 중 ${interpretation.unexplainedStoredUnknown}건은 현재 parser로 사유를 재현할 수 없습니다. 이전 기록의 판정이므로 유지하며 결함 없음·검사 통과로 보지 않습니다. 부록의 원문을 직접 확인하세요.`);
   }
   const checkTable = checks => ['| 검사 | 결과 | 개수 | 원인 주장 |', '|---|---|---|---|',
-    ...checks.map(item => `| ${cellCode(item.name)} | ${checkStatus[item.status] ?? cell(item.status)} | ${item.count ?? '-'} | ${item.cause ? `${cell(item.cause.text)} (확인 안 됨)` : '-'} |`)];
+    ...checks.map(item => `| ${cellCode(item.name)} | ${checkStatus[item.status] ?? cellCode(item.status)} | ${item.count ?? '-'} | ${item.cause ? `${cellCode(item.cause.text)} (확인 안 됨)` : '-'} |`)];
   lines.push('', '## 3. 리뷰어가 원문에 보고한 로컬 검사 (주장, 실행 증명 아님)', '');
   if (storedChecks === null) lines.push(`- 판정 기록의 결과(v${result.v})에는 리뷰어 검사 기록이 없습니다.`);
   else if (storedChecks.length) lines.push(...checkTable(storedChecks));
@@ -646,7 +653,7 @@ export function buildAttentionDraft(input, listLimit = maxListedCommands) {
   if (effective.unknown) lines.push('', '- 원문 일부가 자동 해석 문법 밖이므로 이 표에 없는 검사 주장이 원문에 있을 수 있습니다.');
   lines.push('', '## 4. 리뷰어 job 실행 기록 (plugin 로컬 로그)', '');
   if (jobLog.status === 'captured') {
-    lines.push(`- 로그 사본 SHA-256: \`${jobLog.logSha256}\` (저장 ${jobLog.capturedAt})`,
+    lines.push(`- 로그 사본 SHA-256: ${code(jobLog.logSha256)} (저장 ${code(jobLog.capturedAt)})`,
       `- 리뷰 완료 증거: ${completionText(jobLog.completion)}`, '');
     if (jobLog.commands.length) {
       lines.push('| 시각 | 명령 | 결과 |', '|---|---|---|');
@@ -673,10 +680,10 @@ export function buildAttentionDraft(input, listLimit = maxListedCommands) {
   const checks = ledgerChecks(result);
   lines.push('', '## 6. 원격 CI (리뷰 완료 시점 ledger 기록)', '',
     '- 리뷰를 마친 뒤 wrapper가 ledger에 남긴 값입니다. 초안 생성·게시 시점의 상태가 아니며, 현재 HEAD의 필수 CI는 `--confirm`이 다시 확인합니다.', '',
-    '| 검사 | 상태 |', '|---|---|', ...(checks.length ? checks.map(item => `| ${cell(item.name)} | ${cell(item.status)} |`) : ['| (기록 없음) | - |']));
+    '| 검사 | 상태 |', '|---|---|', ...(checks.length ? checks.map(item => `| ${cellCode(item.name)} | ${cellCode(item.status)} |`) : ['| (기록 없음) | - |']));
   lines.push('', '## 7. 불확실성', '', ...uncertainties({ result, jobLog, interpretation, recovered, legacy }).map(item => `- ${item}`));
   lines.push('', '## 8. 관리자 판단 (관리자 작성)', '',
-    '> 관리자는 아래 두 marker 사이만 작성합니다. marker 밖의 자동 생성 근거를 바꾸거나 marker를 지우거나 복제하면 `/review-gate` 준비 도구가 거부합니다. 이 영역에는 제목·HTML·HTML 주석·제어 문자를 쓸 수 없고 코드 블록은 닫아야 하며, 개인정보·인증값 검사를 합니다. 게시한 뒤 댓글을 수정하면 다시 게시해야 합니다.', '',
+    `> 관리자는 아래 두 marker 사이만 작성합니다. marker 밖의 자동 생성 근거를 바꾸거나 marker를 지우거나 복제하면 \`/review-gate\` 준비 도구가 거부합니다. ${judgementRuleText} 게시 전에 \`--check-draft\`로 검사하고, 게시한 뒤 댓글을 수정하면 다시 게시해야 합니다.`, '',
     judgementStart,
     blocking ? '- [ ] 차단 지적을 수정하고 새 HEAD를 다시 리뷰할 계획' : '- [ ] critical/high/medium 지적 0건과 리뷰 완료 기록을 인정하는가',
     '- [ ] unknown·리뷰어 로컬 검사 실패의 원인 판단: (작성)',
@@ -699,7 +706,7 @@ export function buildAttentionDraft(input, listLimit = maxListedCommands) {
   const raw = lines.map((line, index) => reservedLines.has(index) ? line : neutralizeMarkers(line)).join('\n');
   const marker = fence(copy);
   const body = [redactForPosting(raw).text, `${marker}text`, copy, marker, ''].join('\n');
-  if (body.length > maxDraftChars) {
+  if (utf8Bytes(body) > maxDraftBytes) {
     if (listLimit > 0) return buildAttentionDraft(input, 0);
     stop('review-attention-draft-too-large', '초안 크기 상한 초과');
   }
@@ -727,29 +734,92 @@ function judgementParts(body) {
   if (tags !== 2 || startAt < 0 || endAt < 0 || endAt < afterStart) return 'invalid';
   return { outside: body.slice(0, afterStart + 1) + body.slice(endAt + 1), region: endAt > afterStart ? body.slice(afterStart + 1, endAt) : '' };
 }
-// 판단 영역 내용 규칙. 근거 영역처럼 보이게 하거나(제목·setext 제목) 영역 밖을 가리는(HTML·주석·닫히지 않은 코드 블록·방향 제어 문자) 표기를 막는다.
-export const maxJudgementChars = 20_000;
+// 판단 영역 내용 규칙(허용 목록, Issue #49 후속). 바이트 일치만으로는 GitHub 화면에서 영역 밖 근거가 숨거나 다른 뜻으로 보이는 것을 막지
+// 못하므로 영역에 쓸 수 있는 표기를 좁게 정한다. 허용: 일반 문장, 간단한 목록(-, *, +, 1. 1), 들여쓰기 0~3칸)과 할 일 상자([ ], [x]),
+// 같은 줄 안의 굵게·기울임·취소선(~~)·인라인 코드(`한 쌍`), https://github.com/ 주소(첨부·assets 제외).
+// 거부: 여러 줄 코드 블록(물결·백틱 3개 이상, 4칸 이상 들여쓰기)·제목·setext 제목·구분선·인용문·표·HTML·HTML 엔티티·대괄호(링크·참조 링크와
+// 정의·이미지·각주)·수식($)·다른 주소, 허용 목록 밖 문자(제어·방향 제어·폭 없는 문자·전각·유사 문자·탭), 예약된 marker 이름.
+// 문자 허용 목록: 출력 가능한 ASCII, 한글 음절·호환 자모(채움 문자 제외), CJK 한자, 자주 쓰는 문장 부호·화살표·원 숫자·확인 기호.
+export const judgementRuleText = '이 영역에는 일반 문장, 간단한 목록(-, *, +, 1.)과 할 일 상자([ ], [x]), 같은 줄 안의 굵게·기울임·취소선·인라인 코드, https://github.com/ 주소만 쓸 수 있습니다. 제목·인용문(>)·표(|)·구분선·코드 블록·4칸 이상 들여쓰기·HTML·HTML 엔티티·대괄호 링크·이미지·각주·수식($)·다른 주소와 허용 밖 문자(탭·제어·방향 제어·폭 없는 문자·전각·유사 문자)는 거부하며, 영역은 12,000바이트까지이고 개인정보·인증값 검사를 합니다.';
+const judgementCharacters = /^[\n\x20-\x7E\u00B7\u00D7\u2013\u2014\u2018\u2019\u201C\u201D\u2022\u2026\u203B\u2190-\u2193\u2460-\u2473\u26A0\u2705\u2714\u2716\u274C\u3001\u3002\u300C-\u300F\u3131-\u3163\u3165-\u318E\u4E00-\u9FFF\uAC00-\uD7A3\uFE0F]*$/;
+const listMarker = /^(?:[-*+]|\d{1,9}[.)])( +|$)/;
+const thematicBreak = /^ {0,3}([-*_])(?: *\1){2,} *$/;
+const setextUnderline = /^ {0,3}(?:=+|-+) *$/;
+const allowedAddress = /^https:\/\/github\.com\/(?!user-attachments(?:\/|$))(?![^\s/]+\/[^\s/]+\/assets(?:\/|$))\S*$/;
 export function judgementProblem(region) {
-  if (region.length > maxJudgementChars) return 'too-long';
-  if (/<!--|-->/.test(region)) return 'comment';
-  if (/<\/?[A-Za-z!?]/.test(region)) return 'html';
-  if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/.test(region)) return 'control';
-  if (/^ {0,3}#{1,6}(?:[ \t]|$)/m.test(region)) return 'heading';
-  if (/^ {0,3}(?:=+|-{2,})[ \t]*$/m.test(region)) return 'setext';
-  if (region.split('\n').filter(line => /^ {0,3}(?:`{3,}|~{3,})/.test(line)).length % 2) return 'fence';
+  if (utf8Bytes(region) > maxJudgementBytes) return 'too-long';
+  if (!judgementCharacters.test(region) || /(?<![\u26A0\u2705\u2714\u2716\u274C])\uFE0F/.test(region)) return 'character';
+  if (region.toLowerCase().replace(/[^a-z0-9]/g, '').includes('photoselectoradmin')) return 'marker';
+  if (/[<>]/.test(region)) return 'html';
+  if (/&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);/.test(region)) return 'entity';
+  if (region.includes('|')) return 'table';
+  if (region.includes('$')) return 'math';
+  if (/`{3,}|~{3,}/.test(region)) return 'code-block';
+  for (const [address] of region.matchAll(/(?:\b[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/|\bwww\.)\S*/g)) if (!allowedAddress.test(address)) return 'address';
+  for (const line of region.split('\n')) {
+    if (!line.trim()) continue;
+    if (/^ {4,}/.test(line)) return 'indented-code';
+    if (thematicBreak.test(line)) return 'thematic-break';
+    if (setextUnderline.test(line)) return 'setext';
+    // 같은 줄의 목록 표시(중첩 포함)를 벗긴 내용에도 블록 문법이 없어야 한다(목록 안의 제목·구분선·코드 블록).
+    let content = line.replace(/^ {0,3}/, '');
+    for (let marker = listMarker.exec(content); marker && content; marker = listMarker.exec(content)) {
+      if (marker[1].length > 4) return 'indented-code';
+      content = content.slice(marker[0].length);
+    }
+    if (thematicBreak.test(content) || setextUnderline.test(content)) return 'thematic-break';
+    content = content.replace(/^\[[ xX]\](?= |$)/, '');
+    if (/^#{1,6}(?: |$)/.test(content)) return 'heading';
+    if (/[[\]]/.test(content)) return 'link';
+    if (content.replace(/`[^`]+`/g, '').includes('`')) return 'inline-code';
+  }
   return null;
 }
 const trimEnd = text => text.replace(/\s+$/, '');
 
-// 관리자가 실행할 다음 단계. Agent는 이 명령을 대신 실행하지 않는다.
+// 화면에 보여 줄 로컬 파일 경로. 실행 위치(저장소 루트) 아래면 상대 경로로 써서 홈 경로·계정 이름을 출력하지 않는다.
+// 아래가 아니면 명령 실행에 절대 경로가 필요하므로 그대로 쓰되, 이 기기 전용이라 공유하면 안 된다는 표시(localOnly)를 붙인다.
+export const localOnlyNotice = '이 출력의 파일 경로·명령에는 이 기기의 절대 경로(사용자 홈·계정 이름 포함)가 있습니다. 이 기기에서 실행할 때만 쓰고 이슈·PR·채팅 등에 공유하지 마세요.';
+export function localPathView(path, cwd) {
+  const rel = relative(cwd, path);
+  if (rel && !rel.startsWith('..') && !isAbsolute(rel)) return { path: rel.split(pathSep).join('/'), shareable: true };
+  return { path, shareable: false };
+}
+
+// 관리자가 실행할 다음 단계. Agent는 이 명령을 대신 실행하지 않는다. 경로는 저장소 루트 기준이다.
 export function adminNextSteps({ target, draftPath }) {
   const pr = `${target.number} --repo ${target.repository}`;
   return [
     `1. 초안을 열어 기록을 확인하고 "8. 관리자 판단"의 marker 사이만 작성합니다(원문은 로컬 ledger에 있으며 초안 부록은 게시용 비식별화 사본입니다): ${draftPath}`,
-    `2. 관리자가 직접 게시합니다: gh pr comment ${pr} --body-file "${draftPath}"`,
-    `3. 게시한 댓글 URL로 확인 문구를 준비합니다(게시 후 댓글을 수정하지 마세요): npm run review:attention -- ${target.repository} ${target.number} --confirm <댓글 URL>`,
-    '4. 출력된 /review-gate 파일을 확인한 뒤 관리자가 직접 게시합니다. High는 /merge-approve도 관리자가 직접 작성합니다.',
+    `2. 게시 전에 작성한 초안 전체를 검사합니다(GitHub에 쓰지 않음): npm run review:attention -- ${target.repository} ${target.number} --check-draft "${draftPath}"`,
+    `3. 관리자가 직접 게시합니다: gh pr comment ${pr} --body-file "${draftPath}"`,
+    `4. 게시한 댓글 URL로 확인 문구를 준비합니다(게시 후 댓글을 수정하지 마세요): npm run review:attention -- ${target.repository} ${target.number} --confirm <댓글 URL>`,
+    '5. 출력된 /review-gate 파일을 확인한 뒤 관리자가 직접 게시합니다. High는 /merge-approve도 관리자가 직접 작성합니다.',
   ];
+}
+
+// 관리자 보고서 본문(게시 전 초안 파일 또는 게시된 댓글)을 현재 대상·ledger·job 로그로 다시 만든 초안과 대조한다.
+// 게시 전 검사(--check-draft)와 확인(--confirm)이 같은 기준을 쓴다. 통과하면 판단 영역 크기만 돌려준다(내용은 돌려주지 않음).
+export function verifyAdminReport({ body, target, description, ledger, jobLog, blockers, local = [] }) {
+  if (!isReportBody(body)) stop('review-attention-comment-invalid', '보고서 형식 아님');
+  if (legacyDraftMarkers.some(marker => body.includes(`<!-- ${marker} `))) stop('review-attention-draft-outdated', '이전 형식 초안');
+  if (utf8Bytes(body) > maxCommentBytes) stop('review-attention-comment-too-large', '보고서 크기 상한 초과');
+  const expected = buildAttentionDraft({ target, risk: description.risk, implementedBy: description.meta['implemented-by'], result: ledger.result,
+    blockers, ledger, jobLog, local });
+  const want = judgementParts(expected.body);
+  if (!want || want === 'invalid') stop('review-attention-gate-mismatch', '초안 판단 영역 생성 오류');
+  const posted = judgementParts(body);
+  if (posted === null) stop('review-attention-comment-invalid', '판단 영역 marker 없음');
+  if (posted === 'invalid') throw Object.assign(new Error('판단 영역 marker 중복·순서·줄 오류'), { code: 'review-attention-judgement-invalid', judgement: 'marker' });
+  if (trimEnd(posted.outside) !== trimEnd(want.outside) || !body.includes(`<!-- ${draftMarker} ${expected.key} -->`)) {
+    stop('review-attention-comment-invalid', '근거 영역이 다시 만든 초안과 다름');
+  }
+  const problem = judgementProblem(posted.region);
+  if (problem) throw Object.assign(new Error('판단 영역 표기 규칙 위반'), { code: 'review-attention-judgement-invalid', judgement: problem });
+  // 관리자 판단 영역을 포함한 게시본 전체의 개인정보·인증값 검사. 종류별 개수만 알린다.
+  const found = privacyFindings(body, { local });
+  if (privacyKinds(found).length) throw privacyError(found, 'review-attention-privacy');
+  return { bytes: utf8Bytes(body), judgementBytes: utf8Bytes(posted.region) };
 }
 
 // 관리자가 게시한 보고서 댓글이 현재 대상·결과에서 나온 초안과 같은지 확인한 뒤 `/review-gate` 문구만 만든다.
@@ -772,22 +842,7 @@ export async function prepareAttentionConfirmation({ github, packet, state, ledg
   // 게시 후 수정한 댓글은 쓰지 않는다. 확인 뒤 수정은 게이트 근거 digest가 막고, 확인 전 수정은 여기서 막는다.
   if (typeof comment.created_at !== 'string' || comment.created_at !== comment.updated_at) stop('review-attention-comment-edited', '게시 후 수정된 댓글');
   const body = normalizeNewlines(comment.body);
-  if (!isReportBody(body)) stop('review-attention-comment-invalid', '보고서 형식 아님');
-  if (legacyDraftMarkers.some(marker => body.includes(`<!-- ${marker} `))) stop('review-attention-draft-outdated', '이전 형식 초안');
-  const expected = buildAttentionDraft({ target, risk: description.risk, implementedBy: description.meta['implemented-by'], result: ledger.result,
-    blockers, ledger, jobLog, local });
-  const want = judgementParts(expected.body);
-  if (!want || want === 'invalid') stop('review-attention-gate-mismatch', '초안 판단 영역 생성 오류');
-  const posted = judgementParts(body);
-  if (posted === null) stop('review-attention-comment-invalid', '판단 영역 marker 없음');
-  if (posted === 'invalid') stop('review-attention-judgement-invalid', '판단 영역 marker 중복·순서·줄 오류');
-  if (trimEnd(posted.outside) !== trimEnd(want.outside) || !body.includes(`<!-- ${draftMarker} ${expected.key} -->`)) {
-    stop('review-attention-comment-invalid', '근거 영역이 다시 만든 초안과 다름');
-  }
-  if (judgementProblem(posted.region)) stop('review-attention-judgement-invalid', '판단 영역 표기 규칙 위반');
-  // 관리자 판단 영역을 포함한 게시본 전체의 개인정보·인증값 검사. 종류별 개수만 알린다.
-  const found = privacyFindings(body, { local });
-  if (privacyKinds(found).length) throw privacyError(found, 'review-attention-privacy');
+  verifyAdminReport({ body, target, description, ledger, jobLog, blockers, local });
   if (localReportsForTarget(state.comments, target).length) stop('review-attention-bot-report', '같은 대상의 봇 보고서가 이미 있음');
   // 저장 결과와 현재 재해석 중 큰 지적 수를 쓴다. 해석이 같으면 저장 결과와 같다. 재해석으로 unknown·지적을 줄이지 않는다.
   const findings = (ledger.interpretation ?? interpretStoredResult(ledger.result, ledger.storedParserVersion ?? null)).effectiveFindings;
