@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { redactForPosting, redactionRules, privacyFindings, privacyFindingsDeep, secretFindings, localIdentifiers, assertNoPrivacy,
   privacyError, privacySummary, privacyKinds, maskForDisplay, maskDeep, detectionViews, maxDecodeRounds, withheldText } from './review-privacy.mjs';
@@ -523,4 +523,86 @@ test('PR #50 재검토: 고정 시드 조합(형식 11×끝 11×인코딩 8×이
   }
   assert.equal(cases, 2_856, '조합 수');
   assert.deepEqual(failures.slice(0, 20), [], `실패 ${failures.length}건`);
+});
+
+// ---- PR #50 재리뷰(a5ff2e8) Medium: 정규식 역추적 방지 ----------------------------------------------------------------------
+// 구분자 토큰이 겹쳐(`\\`를 한 토큰으로도 `\` 두 개로도 읽음) `${sep}+`가 실패할 때 나누는 방법을 모두 시도했다(역슬래시 40개에 5초 초과).
+// 같은 점검에서 `file:` 뒤 구분자 반복(`${sep}*${sep}+`)과 `user_id` 뒤 공백(`\s*["']?\s*`)의 제곱 시간도 확인해 함께 고쳤다.
+// 측정은 별도 프로세스에서 하고 제한 시간에 강제 종료한다(역추적이 다시 생겨도 테스트 자체는 멈추지 않는다).
+// 기준 선정 근거:
+// - 입력은 약 16,000자와 4배인 약 64,000자 두 크기로 잰다. 수정 후 로컬(Windows)에서 64,000자 처리는 경로별 최대 약 60ms였다.
+// - 절대 기준 1,500ms: 로컬 최댓값의 약 25배 여유(CI 러너가 느리거나 다른 테스트 파일과 동시에 돌아도 넘지 않을 값). 수정 전에는 지수 시간
+//   입력이 끝나지 않았고(제한 시간 초과), 제곱 시간 입력은 64,000자에서 5초를 넘었다.
+// - 증가 추세 기준 `큰 입력 ≤ 작은 입력 × 8 + 250ms`: 선형이면 약 4배, 제곱이면 약 16배다. 8배는 선형의 잡음·GC를 흡수하고 제곱은 잡는다.
+//   250ms는 작은 값(수 ms)에서 타이머 해상도·GC 한 번으로 비율이 크게 흔들리는 것을 흡수한다.
+// - 프로세스 전체 제한 60초: 로컬 전체 측정 약 5초의 12배.
+const perfInputs = [
+  // [이름, 앞부분, 반복 단위, 뒷부분] — 대부분 경로가 완성되지 않는 입력(앞부분은 맞지만 Users·계정이 없음)이다.
+  ['드라이브+역슬래시(재리뷰 재현)', 'C:', '\\', 'x'], ['드라이브+슬래시', 'C:', '/', 'x'], ['드라이브+JSON 슬래시', 'C:', '\\/', 'x'],
+  ['드라이브+URL', 'C%3A', '%5C', 'x'], ['드라이브+이중 URL', 'C%253A', '%255C', 'x'], ['드라이브+JSON 유니코드', 'C\\u003a', '\\u005c', 'x'],
+  ['드라이브+전각', 'C：', '＼', 'x'], ['드라이브+HTML 엔티티', 'C&#58;', '&#92;', 'x'], ['드라이브+혼합 구분자', 'C:', '\\/%5C＼&#92;\\u005c', 'x'],
+  ['긴 경로 접두', '\\\\?', '\\', 'x'], ['file URI', 'file:', '/', 'x'], ['file URI JSON', 'file:', '\\/', 'x'],
+  ['UNC 호스트', '\\\\nas', '\\', 'x'], ['UNC 여러 칸', '\\\\nas', '\\a', 'x'], ['WSL UNC', '\\\\wsl$\\Ubuntu', '\\', 'x'], ['WSL 마운트', '/mnt/c', '/', 'x'],
+  ['POSIX 홈', '/home', '/', ''], ['macOS 볼륨', '/Volumes/disk', '/', 'x'], ['도메인 계정', 'DESKTOP-ABC1234', '\\', ''],
+  ['macOS 볼륨+전각', '／Volumes', '＼', 'x'], ['macOS 볼륨 이름 뒤 URL 구분자', '/Volumes/a', '%5C', 'x'],
+  ['전각 구분자만', '', '＼', ''], ['엔티티 구분자만', '', '&#92;', ''], ['역슬래시만', '', '\\', ''],
+  ['계정 뒤 낱말', 'C:\\Users\\', 'a ', ''], ['~ 반복', '', '~a', ''], ['user_id 뒤 공백', 'user_id', ' ', 'x'],
+  ['이메일 도메인', 'a@b', '.c1', ''], ['git 주소 앞부분', 'git@', 'aa.', ''], ['URL 인증 정보', 'a://b:', ':', ''],
+  ['인코딩 탐지 사본', '', '%25', ''], ['HTML 엔티티 사본', '', '&amp;', ''],
+  // 정상 입력: 완성된 경로·이메일이 섞인 문장.
+  ['정상 경로 문장', '', 'see C:\\Users\\tester\\a.ts:3 and /home/dev/x and \\\\nas\\s\\Users\\bob\\y, mail a@example.com. ', ''],
+];
+
+test('PR #50 재리뷰 Medium: 구분자 반복·불완전한 경로에서 비식별화·최종 검사·진단 출력이 입력 길이에 비례해 끝난다(별도 프로세스, 강제 종료)', () => {
+  const script = String.raw`
+    const { redactForPosting, privacyFindings, maskForDisplay } = await import(${JSON.stringify(new URL('./review-privacy.mjs', import.meta.url).href)});
+    const time = run => { const start = performance.now(); run(); return performance.now() - start; };
+    for (const [name, prefix, unit, suffix] of JSON.parse(process.argv[1])) {
+      const sizes = [16_000, 64_000].map(chars => prefix + unit.repeat(Math.ceil(chars / unit.length)) + suffix);
+      const row = sizes.map(text => [time(() => redactForPosting(text)), time(() => privacyFindings(text)), time(() => maskForDisplay(text))]);
+      // 경로가 완성되지 않는 입력(Users·계정 없음)은 바꾸지 않아야 한다.
+      const unchanged = sizes.every(text => redactForPosting(text).text === text);
+      process.stdout.write(JSON.stringify({ name, row, unchanged }) + '\n');
+    }`;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, JSON.stringify(perfInputs)], {
+    encoding: 'utf8', timeout: 60_000, killSignal: 'SIGKILL', maxBuffer: 1 << 20 });
+  const rows = result.stdout.split('\n').filter(Boolean).map(line => JSON.parse(line));
+  const stuck = perfInputs[rows.length]?.[0];
+  assert.equal(result.status, 0, `측정 프로세스가 끝나지 않았거나 실패: ${stuck ?? '알 수 없음'} (signal ${result.signal})`);
+  assert.equal(rows.length, perfInputs.length);
+  const paths = ['비식별화', '최종 검사', '진단 출력'];
+  const problems = [];
+  // 앞 24개(드라이브~역슬래시만)는 경로가 완성되지 않는 입력이다.
+  const incomplete = new Set(perfInputs.slice(0, 24).map(([name]) => name));
+  for (const { name, row: [small, big], unchanged } of rows) {
+    if (incomplete.has(name) && !unchanged) problems.push(`${name}: 경로가 아닌 구분자 반복을 바꿈`);
+    paths.forEach((path, index) => {
+      if (big[index] > 1_500) problems.push(`${name}/${path}: 64,000자 ${Math.round(big[index])}ms > 1,500ms`);
+      if (big[index] > small[index] * 8 + 250) problems.push(`${name}/${path}: 증가 ${Math.round(small[index])}ms → ${Math.round(big[index])}ms`);
+    });
+  }
+  assert.deepEqual(problems, []);
+});
+
+test('PR #50 재리뷰 Medium: 구분자 토큰을 하나로 읽도록 바꿔도 JSON 이스케이프·긴 경로 접두·file URI·UNC의 비식별화 결과는 같다', () => {
+  const kept = [
+    [String.raw`see file:\/\/localhost\/C:\/Users\/tester\/a.ts`, String.raw`see ~\/a.ts`],
+    [String.raw`see file:\/\/\/C:\/Users\/tester\/a.ts`, String.raw`see ~\/a.ts`],
+    [String.raw`see \\\\?\\C:\\Users\\tester\\a.ts`, String.raw`see ~\\a.ts`],
+    [String.raw`see \\\\wsl$\\Ubuntu\\home\\tester\\a`, String.raw`see ~\\a`],
+    [String.raw`see \/home\/tester\/a and \/Users\/John Smith\/a`, String.raw`see ~\/a and ~\/a`],
+    [String.raw`{"p":"\\\\nas\\share\\Users\\tester\\a"}`, String.raw`{"p":"~\\a"}`],
+    ['see file:///mnt/c/Users/tester/a and file:/mnt/c/Users/tester/b', 'see ~/a and ~/b'],
+    [String.raw`see DESKTOP-ABC1234\\tester\\x`, String.raw`see <domain-account>\\x`],
+    [`user_id = "ab12cd" and user_id  :  "x1yz" and account_id': 'zz99'`, `user_id = "<account-id>" and user_id  :  "<account-id>" and account_id': '<account-id>'`],
+    ['/Volumes/My Disk/Users/John Smith/a and ／Volumes／Data／Users／tester／b', '~/a and ~／b'],
+    ['/Volumes/a＼b/Users/tester/x and /Volumes/D&amp;E/Users/tester/y', '~/x and ~/y'],
+    // 구분자 표기만으로 된 볼륨 이름은 구분자 열에 함께 읽혀 볼륨 이름 없이도 가린다(이전 결과 유지). 볼륨 이름 없는 /Volumes/Users/<계정>도 가린다(가리는 쪽으로만 넓어짐).
+    ['/Volumes/＼/Users/tester/x and /Volumes/Users/tester/y', '~/x and ~/y'],
+  ];
+  for (const [input, expected] of kept) {
+    assert.equal(redactForPosting(input).text, expected, input);
+    assert.deepEqual(privacyFindings(expected), {}, expected);
+  }
+  // 구분자만 길게 이어진 글을 바꾸지 않는지는 위 별도 프로세스 측정에서 확인한다(수정 전 코드에서는 이 입력이 끝나지 않아 여기서 실행하면 테스트가 멈춘다).
 });

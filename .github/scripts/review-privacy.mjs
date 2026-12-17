@@ -19,7 +19,11 @@ export const redactionRules = 'photo-selector-redaction:v2';
 
 // 경로 구분자 표기: `\\`(JSON 이스케이프), `\/`, JSON 유니코드 이스케이프 `\u005c`·`\u002f`, `\`, `/`, URL 인코딩 `%5C`·`%2F`,
 // 이중 URL 인코딩 `%255C`·`%252F`, 전각 `＼`·`／`, HTML 엔티티 `&#92;`·`&#x5c;`·`&bsol;`·`&#47;`·`&#x2f;`·`&sol;`.
-const sep = String.raw`(?:\\\\|\\\/|\\u005[Cc]|\\u002[Ff]|\\|\/|%25(?:5[Cc]|2[Ff])|%5[Cc]|%2[Ff]|\uFF3C|\uFF0F|&#(?:92|47);|&#[xX](?:5[Cc]|2[Ff]);|&(?:bsol|sol);)`;
+// 구분자 한 개(토큰)는 모호하지 않게 읽는다: 같은 글을 토큰 여러 개로 나누는 방법이 하나뿐이다(a5ff2e8 재리뷰 지적).
+// 이전에는 `\\`(JSON 이스케이프 역슬래시)·`\/`를 한 토큰으로도, `\` 두 개·`\`+`/`로도 읽을 수 있어 `${sep}+`가 실패할 때 나누는 방법을
+// 모두 시도했다(역슬래시 n개에 지수 시간). 이제 `\`·`/`는 한 글자씩만 토큰이고, `\\`·`\/`는 `${sep}+`(또는 sepRun)가 두 토큰으로 읽는다.
+// `\` 뒤의 `u005c`·`u002f`는 함께 읽는다(그 뒤에 이어질 토큰은 `u`로 시작하지 않으므로 다른 분할이 없다). 나머지 표기는 첫 글자부터 서로 다르다.
+const sep = String.raw`(?:\\(?:u005[Cc]|u002[Ff])?|\/|%25(?:5[Cc]|2[Ff])|%5[Cc]|%2[Ff]|\uFF3C|\uFF0F|&#(?:92|47);|&#[xX](?:5[Cc]|2[Ff]);|&(?:bsol|sol);)`;
 const colon = String.raw`(?::|%253[Aa]|%3[Aa]|\\u003[Aa]|\uFF1A|&#58;|&#[xX]3[Aa];|&colon;)`;
 
 // ---- 계정 이름 경계(PR #50 재검토 지적 이후) ----------------------------------------------------------------------------
@@ -100,11 +104,14 @@ const usersRoot = '(?:Users|Documents and Settings)';
 // UNC 시작은 같은 구분자 두 개다(`\\`, `//`, `%5C%5C`, `\u005c\u005c` …).
 const twoSeparators = String.raw`(?:\\\\\\\\|\\\\|\/\/|(?:\\u005[Cc]){2}|(?:\\u002[Ff]){2}|(?:%(?:25)?5[Cc]){2}|(?:%(?:25)?2[Ff]){2}|\uFF3C{2}|\uFF0F{2}`
   + String.raw`|(?:&#92;|&#[xX]5[Cc];|&bsol;){2}|(?:&#47;|&#[xX]2[Ff];|&sol;){2})`;
-const fileScheme = String.raw`file${colon}(?:${sep}${sep}[A-Za-z0-9.\-]*)?`;
+// `//`(구분자 2개), JSON 이스케이프 `\/\/`(4개). 3·4개는 `file:///`처럼 호스트가 빈 경우도 받는다(반복 횟수가 고정이라 역추적이 늘지 않음).
+const fileScheme = String.raw`file${colon}(?:${sep}{2,4}[A-Za-z0-9.\-]*)?`;
 const fileUri = String.raw`(?:${fileScheme}${sep}*)`;
-const longPrefix = String.raw`(?:${twoSeparators}(?:[?.]|%(?:25)?3[Ff]|%(?:25)?2[Ee]|\\u003[Ff]|\\u002[Ee]|\uFF1F|&#63;|&#46;)${sep})`;
+// 끝 구분자는 JSON 이스케이프(`\\`)면 토큰 2개라 1~2개를 받는다.
+const longPrefix = String.raw`(?:${twoSeparators}(?:[?.]|%(?:25)?3[Ff]|%(?:25)?2[Ee]|\\u003[Ff]|\\u002[Ee]|\uFF1F|&#63;|&#46;)${sep}{1,2})`;
 // POSIX 경로 시작: 단어·경로 문자 뒤(src/home/… 같은 상대 경로)가 아니어야 한다. JSON 이스케이프 줄바꿈(\n·\t·\r) 뒤는 허용한다.
-const start = String.raw`(?:(?<![A-Za-z0-9_.~\-\\\/%])|(?<=\\[ntr]))`;
+// 구분자 표기(전각·HTML 엔티티 포함) 바로 뒤도 아니어야 한다. 구분자가 길게 이어진 글에서 위치마다 다시 시작하면 제곱 시간이 된다.
+const start = String.raw`(?:(?<![A-Za-z0-9_.~\-\\\/%])(?<!${sep})|(?<=\\[ntr]))`;
 // 드라이브 문자는 다른 글자 바로 뒤가 아니어야 한다(file:///Users/…의 `e:` 오인 방지). JSON 이스케이프 줄바꿈 뒤와, 인코딩된 구분자·콜론
 // (`%5C`, `%2F`, `%3A`, `\u005c` …, 끝 글자가 영문자) 바로 뒤는 허용한다.
 const afterEncodedSeparator = String.raw`(?<=%(?:25)?(?:5[Cc]|2[Ff]|3[Aa])|\\u00(?:5[Cc]|2[Ff]|3[Aa]))`;
@@ -130,12 +137,16 @@ const personalRules = [
   // Windows 드라이브 사용자 경로: C:\Users\<계정>, C:/Users/<계정>, 혼합·대소문자, JSON 이스케이프, file URI, \\?\ 접두, 인코딩 표기.
   ...windowsHome('user-path', String.raw`(?:${fileUri}|${longPrefix})?${driveStart}${sep}+${usersRoot}${sep}+`),
   // 일반 UNC 공유 아래 사용자 폴더: \\<호스트>\<공유>\Users\<계정>(공유 3단계까지). 호스트·공유 이름도 함께 가린다. URL(https://)은 제외한다.
-  ...windowsHome('unc-path', String.raw`(?<![A-Za-z0-9_.~\-\\\/%:])${uncStart}(?!${wslHost})${segment}(?:${sep}+${segment}){0,3}?${sep}+${usersRoot}${sep}+`),
+  ...windowsHome('unc-path', String.raw`(?<![A-Za-z0-9_.~\-\\\/%:])(?<!${sep})${uncStart}(?!${wslHost})${segment}(?:${sep}+${segment}){0,3}?${sep}+${usersRoot}${sep}+`),
   // WSL 마운트 /mnt/c/Users/<계정>.
-  ...windowsHome('wsl-path', String.raw`${start}(?:${fileUri})?${sep}+mnt${sep}+[a-z]${sep}+${usersRoot}${sep}+`),
+  // file URI 뒤에는 구분자 반복을 한 번만 둔다(`${sep}*${sep}+`처럼 이어 두면 나누는 위치마다 다시 시도해 제곱 시간).
+  ...windowsHome('wsl-path', String.raw`${start}(?:${fileScheme})?${sep}+mnt${sep}+[a-z]${sep}+${usersRoot}${sep}+`),
   // Git Bash·Cygwin 드라이브 /c/Users/<계정>, /cygdrive/c/Users/<계정>, macOS 다른 볼륨 /Volumes/<볼륨>/Users/<계정>.
   ...windowsHome('user-path', String.raw`${start}(?:${sep}+cygdrive)?${sep}+[a-z]${sep}+${usersRoot}${sep}+`),
-  ...windowsHome('user-path', String.raw`${start}${sep}+Volumes${sep}+[^\n\r"'\x60\/\\]{1,64}?${sep}+${usersRoot}${sep}+`),
+  // 볼륨 이름 칸은 `/`·`\` 밖의 구분자 표기(`%5C`·전각·엔티티)도 받아 앞뒤 `${sep}+`와 겹친다. 앞뒤 구분자 열은 한 번에 끝까지 읽고
+  // 돌려주지 않는다(전방 탐색 캡처 + 역참조). 겹치는 반복을 나누는 방법마다 다시 시도하던 제곱 시간을 막는다(a5ff2e8 재리뷰 후속 점검).
+  // 구분자 표기만으로 된 볼륨 이름(`/Volumes/＼/Users/…`)은 구분자 열에 함께 읽히므로, 볼륨 이름이 없어도(구분자 열 바로 뒤 Users) 계정을 가린다.
+  ...windowsHome('user-path', String.raw`${start}${sep}+Volumes(?=((?:${sep})+))\1(?:[^\n\r"'\x60\/\\]{1,64}?(?=((?:${sep})+))\2)?${usersRoot}${sep}+`),
   // 드라이브 없는 /Users/<계정>(macOS·Windows 루트 기준 경로). 공백 있는 Windows 이름일 수 있어 같은 규칙을 쓴다.
   ...windowsHome('user-path', String.raw`${start}(?:${fileScheme})?${sep}+Users${sep}+`),
   // POSIX 홈: /home/<계정>, /var/home/<계정>, /export/home/<계정>, /usr/home/<계정>, /root. file URI 포함. 계정 이름은 공백 없는 한 덩어리다.
@@ -151,7 +162,8 @@ const personalRules = [
   rule('email', String.raw`(?:(?<![A-Za-z0-9._%+\-])|(?<=\\[ntr]))(?!git(?:@|%40)[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(?::(?![\s\/])|\/))`
     + String.raw`[A-Za-z0-9._%+\-]+(?:@|%40)[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}(?![A-Za-z0-9\-])`, '<email>'),
   // 계정 식별자: user_id·account_id·org_id 등의 값(숫자를 포함한 4자 이상), OpenAI 형식 user-/org-/acct-/proj- 식별자.
-  rule('account-id', String.raw`\b((?:creator_)?(?:user|account|org|organization)_?id)(\s*["']?\s*[:=]\s*["']?)(?=[A-Za-z_\-]*\d)[A-Za-z0-9_\-]{4,}`,
+  // 키와 값 사이의 공백·따옴표는 한 가지로만 읽는다(`\s*["']?\s*`는 따옴표가 없으면 공백을 두 `\s*`로 나누는 방법마다 다시 시도해 제곱 시간).
+  rule('account-id', String.raw`\b((?:creator_)?(?:user|account|org|organization)_?id)(\s*(?:["']\s*)?[:=]\s*["']?)(?=[A-Za-z_\-]*\d)[A-Za-z0-9_\-]{4,}`,
     (_match, key, middle) => `${key}${middle}<account-id>`),
   rule('account-id', String.raw`\b(?:user|org|acct|proj)-[A-Za-z0-9]{20,}\b`, '<account-id>'),
 ];
