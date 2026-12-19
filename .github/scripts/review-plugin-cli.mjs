@@ -10,10 +10,11 @@ import { analyzeReviewText, parserVersion } from './review-result-parser.mjs';
 export { findingsFromText, analyzeReviewText } from './review-result-parser.mjs';
 import { reportHash } from './review-gate-core.mjs';
 import { gitBlobSha } from './merge-pr-core.mjs';
-import { homedir } from 'node:os';
-import { ledgerKey, attentionPaths, readAttentionLedger, captureJobLog, buildAttentionDraft, writeNewOrSame, adminNextSteps, nodeFiles,
+import { homedir, hostname as osHostname } from 'node:os';
+import { localIdentifiers, assertNoPrivacy, maskDeep, privacySummary } from './review-privacy.mjs';
+import { ledgerKey, attentionPaths, readAttentionLedger, captureJobLog, loadJobLog, buildAttentionDraft, writeNewOrSame, adminNextSteps, nodeFiles,
   requireBlocked, blockedState, jobLogSummary, interpretStoredResult, interpretationSummary, loadStoredLedger,
-  publicationState, decidePublication } from './review-attention.mjs';
+  publicationState, decidePublication, localPathView, localOnlyNotice } from './review-attention.mjs';
 
 // CLI에는 원시 오류/API 응답 대신 이 고정 안내만 출력한다.
 export function pluginPublicationFailureMessage(error) {
@@ -26,7 +27,9 @@ export function pluginPublicationFailureMessage(error) {
     'review-recovery-retired': '--recover 자동 복구는 중단됐습니다. 구형 v2 결과·이전 parser 기록·기존 복구 기록은 새로 자동 게시하지 않고 관리자 검토 전용입니다. 기존 ledger·복구 파일을 수정하지 않았고 GitHub 조회·리뷰 호출·게시 요청도 하지 않았습니다. 관리자 검토 초안은 npm run review:attention -- owner/repo PR번호로 만드세요(새 리뷰를 호출하지 않음). 기록이 서로 맞지 않거나 독립 리뷰 계약(역할·리뷰어·출처)과 다르면 초안을 만들지 않으니 수동 리뷰 보고 절차를 사용하세요. 이미 게시 요청한 결과의 영수증은 --recover 없이 같은 명령으로 새 요청 없이 확인합니다.',
     'review-parser-mismatch': '이미 게시 요청한 결과의 판정이 현재 parser·이전 기록과 다르거나 자동 게시 차단 사유가 있습니다. 저장 결과를 바꾸거나 다시 요청·영수증 기록하지 않았습니다. 실제 Actions·봇 댓글·영수증을 사람이 확인하세요.',
     'review-report-too-large': '리뷰 원문이 16000바이트를 초과했습니다. .git의 captured ledger에 원문·job을 보존했으며 자동 게시하지 않습니다.',
+    'review-privacy-blocked': '게시 요청 자료에서 개인정보·인증값 형식(이 기기의 홈·계정·호스트 이름 포함)이 발견되어 GitHub로 보내지 않았습니다. ledger와 원문을 보존했으며 발견한 값은 출력하지 않습니다. 자동 비식별화로 처리할 수 없는 형식이므로 사람이 원문을 확인하세요.',
   };
+  if (error?.privacy && Object.hasOwn(messages, error.code)) return `${messages[error.code]} (검출 종류: ${privacySummary(error.privacy)})`;
   return Object.hasOwn(messages, error?.code) ? messages[error.code] : '리뷰 수집/게시 중단. 완료·대상·형식·기존 ledger와 Actions를 확인하세요. 자동 재시도·추가 AI 호출·관리자 확인·승인은 하지 않습니다. 원시 오류는 출력하지 않습니다.';
 }
 
@@ -78,15 +81,17 @@ async function changedPublicationModules(github, defaultBranch) {
 // 게시하지 않는 이유를 코드 지적·리뷰어 로컬 검사·job 실행 기록·원격 CI로 나눠 원문과 함께 보여준다.
 // codeFindings·reviewerCheckFailures는 판정·관리자 초안·확인 문구와 같은 유효 판정이다(원본·v2 복구·저장·현재 해석 중 항목별 최댓값,
 // 모든 검사 실패와 출처). 기록별 값은 interpretation.previous·stored·current에 따로 둔다. reviewerChecks는 판정 기록에 저장된 검사 기록이다.
-export function attentionOutput(result, blockers, jobLog = null, homeDir = null, interpretation = interpretStoredResult(result)) {
-  return {
+// 화면 출력에서도 리뷰어 글(원문·검사 이름·unknown 발췌·명령)의 경로·이메일·인증값을 가린다(Issue #49). 원문은 ledger에 그대로 있다.
+// local: 최종 검사와 같은 기기 정보 규칙. 진단 출력의 재검사에만 쓴다(기기 정보 자체는 출력하지 않음).
+export function attentionOutput(result, blockers, jobLog = null, homeDir = null, interpretation = interpretStoredResult(result), local = localIdentifiers({ homeDir })) {
+  return maskDeep({
     state: blockedState(blockers), published: false, blockers,
     codeFindings: interpretation.effectiveFindings, interpretation: interpretationSummary(interpretation),
     reviewerCheckFailures: interpretation.failedChecks, reviewerChecks: result.reviewerChecks ?? null,
     jobLog: jobLogSummary(jobLog, homeDir), remoteChecks: result.checks,
     note: '코드 지적 집계와 리뷰어 로컬 검사는 별개입니다. 실패를 통과로 바꾸지 않았고 환경 원인은 리뷰어 주장일 뿐 확인되지 않았습니다. 원문이 실행한 모든 명령을 나열한다는 보장이 없어 plugin job 기록도 대조했습니다. job 기록의 exit 0이 아닌 명령·미완료·확인 불가 기록은 원인을 알 수 없어 차단합니다. 자동 게시하지 않았습니다. adminDraft의 관리자 검토 초안을 확인해 관리자가 직접 판단·게시하세요.',
     result,
-  };
+  }, { local });
 }
 
 // 같은 job의 저장 기록만 조회해 로그 사본을 남긴다(리뷰 실행 아님). 저장·조회 실패는 확인 불가로 둔다.
@@ -96,17 +101,26 @@ function readJobLog({ plugin, result, paths, files, now }) {
 
 // 차단된 결과의 관리자 검토 초안. 완료 ledger는 읽기만 하고 job 로그 사본·초안은 별도 파일에 쓴다.
 // 초안을 만들지 못해도 차단 상태(종료 코드 2)는 그대로이며 실패를 숨기지 않는다.
-function prepareAdminDraft({ paths, target, description, checks, jobLog, files, homeDir }) {
+// 초안 경로는 저장소 루트(실행 위치) 아래면 상대 경로로 보여 준다. 절대 경로가 필요하면 공유 금지 표시(localOnly)를 붙인다.
+function prepareAdminDraft({ paths, target, description, jobLog, files, local, cwd }) {
   try {
     const ledger = readAttentionLedger({ paths, target, implementedBy: description.meta['implemented-by'], files, ignoreLock: true });
-    const blockers = requireBlocked(ledger, jobLog);
+    // 초안은 `review:attention`·`--confirm`과 같은 입력(저장된 job 로그 사본)으로 만든다. 사본을 남기지 못한 경우(조회 실패 등)도
+    // 확인 시점에 다시 만든 초안과 같아야 하기 때문이다(Issue #49). 조회 실패 사유는 wrapper 출력의 jobLog에 남는다.
+    const stored = loadJobLog({ paths, result: ledger.result, files });
+    const blockers = requireBlocked(ledger, stored);
     const draft = buildAttentionDraft({ target, risk: description.risk, implementedBy: description.meta['implemented-by'], result: ledger.result,
-      blockers, ledger, jobLog, remoteChecks: checks, homeDir });
+      blockers, ledger, jobLog: stored, local });
     const draftPath = paths.draft(draft.sha256);
     writeNewOrSame(files, draftPath, draft.body);
-    return { state: 'ready', draftPath, draftSha256: draft.sha256, draftKey: draft.key, jobLog: { status: jobLog.status, reason: jobLog.reason ?? null },
-      nextSteps: adminNextSteps({ target, draftPath }), published: false, approved: false };
-  } catch {
+    const view = localPathView(resolve(cwd, draftPath), cwd);
+    return { state: 'ready', draftPath: view.path, draftSha256: draft.sha256, draftKey: draft.key, jobLog: { status: jobLog.status, reason: jobLog.reason ?? null }, draftJobLogStatus: stored.status,
+      nextSteps: adminNextSteps({ target, draftPath: view.path }), published: false, approved: false, ...(view.shareable ? {} : { localOnly: localOnlyNotice }) };
+  } catch (error) {
+    // 최종 개인정보 검사에 걸리면 게시 가능한 자료로 안내하지 않는다. 종류별 개수만 알린다.
+    if (error?.code === 'review-attention-privacy') {
+      return { state: 'privacy-blocked', reason: `게시용 초안에서 개인정보·인증값 형식이 발견되어 초안을 만들지 않았습니다(검출 종류: ${privacySummary(error.privacy)}). 원본 ledger는 그대로이며 발견한 값은 출력하지 않습니다. 사람이 원문을 확인하세요.`, published: false, approved: false };
+    }
     return { state: 'failed', reason: '관리자 검토 초안을 만들지 못했습니다. 원본 ledger는 그대로이며 npm run review:attention으로 다시 시도하거나 수동 리뷰 보고 절차를 사용하세요.', published: false, approved: false };
   }
 }
@@ -114,7 +128,10 @@ function prepareAdminDraft({ paths, target, description, checks, jobLog, files, 
 // 기존 native reviewer 1회를 감싼다. 같은 대상의 ledger가 있으면 리뷰를 다시 호출하지 않는다.
 // 로컬 ledger·플러그인 파일은 위조 가능하다. workflow에서는 항상 미인증 자료로만 취급한다.
 export async function runPluginPublication({ options, gh, git, plugin, out = console.log,
-  sleep = ms => new Promise(r => setTimeout(r, ms)), maxPolls = 12, now = () => new Date().toISOString(), files = nodeFiles, homeDir = homedir() }) {
+  sleep = ms => new Promise(r => setTimeout(r, ms)), maxPolls = 12, now = () => new Date().toISOString(), files = nodeFiles, homeDir = homedir(),
+  hostname = osHostname(), cwd = process.cwd() }) {
+  // 이 기기의 홈·계정·호스트 이름. 게시 요청 전 차단 검사와 관리자 초안의 최종 검사에만 쓴다.
+  const local = localIdentifiers({ homeDir, hostname });
   // 자동 게시를 위해 새 복구 기록을 만들던 --recover는 중단했다(PR #42 4차 재검증 복구 정책). GitHub 조회·lock·파일 읽기·쓰기·plugin 호출 없이
   // 관리자 검토 안내로 끝낸다. 구형·복구 기록의 관리자 자료는 review:attention(또는 --recover 없는 실행)이 공통 로더로 만든다.
   if (options.recover) throw Object.assign(new Error('--recover 자동 복구 중단'), { code: 'review-recovery-retired' });
@@ -191,8 +208,8 @@ export async function runPluginPublication({ options, gh, git, plugin, out = con
     const stored = load();
     const { result, interpretation } = stored;
     const blocked = (blockers, jobLog) => {
-      const adminDraft = prepareAdminDraft({ paths, target, description: initial.state.evaluation.description, checks: latestChecks, jobLog, files, homeDir });
-      out(JSON.stringify({ ...attentionOutput(result, blockers, jobLog, homeDir, interpretation), adminDraft }, null, 2));
+      const adminDraft = prepareAdminDraft({ paths, target, description: initial.state.evaluation.description, jobLog, files, local, cwd });
+      out(JSON.stringify({ ...attentionOutput(result, blockers, jobLog, homeDir, interpretation, local), adminDraft }, null, 2));
       return 2;
     };
     const existingPublication = state => {
@@ -218,8 +235,12 @@ export async function runPluginPublication({ options, gh, git, plugin, out = con
       try { return publicationState(JSON.parse(readFileSync(path, 'utf8')), 'original'); } catch { return 'unclear'; }
     };
     if (decision.action === 'dispatch') {
+      // GitHub로 보내기 전 로컬 차단(Issue #49). 형식 검사는 판정(reportBlockers의 privacy)에서 이미 했고, 여기서는 이 기기의 홈·계정·호스트
+      // 이름까지 결과 전체를 다시 본다. 걸리면 요청·기록 쓰기 없이 중단한다. 원문을 비식별화해 보내지 않는다(봇 보고서는 원문 hash로 검증된다).
+      // 실제 요청 바이트는 review-evidence-cli가 dispatch 직전에 한 번 더 검사한다. 서버 측 검사는 아직 없다(Issue #49 후속 49-B).
+      assertNoPrivacy(result, { local });
       let preflightError;
-      const status = await runEvidenceCli({ argv: [options.repository, String(options.number), '--result', 'plugin-result.json', '--dispatch'], gh,
+      const status = await runEvidenceCli({ argv: [options.repository, String(options.number), '--result', 'plugin-result.json', '--dispatch'], gh, privacyLocal: local,
         readFile: () => JSON.stringify(result), out: () => {}, err: () => {},
         beforeDispatch: async ({ packet, state }) => {
           try {
