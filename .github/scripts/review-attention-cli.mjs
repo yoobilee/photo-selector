@@ -83,7 +83,7 @@ export async function runAttentionCli({ argv, gh, git, files = nodeFiles, out = 
     // - 진단 자료(공유될 수 있음): 리뷰어 글에서 나온 값(검사 이름·unknown 발췌·명령)의 경로·이메일·계정·인증값을 가린다. 원문에 개인 키
     //   표시가 있으면 발췌에 남은 키 본문처럼 보이는 글도 가린다.
     // - 로컬 실행 안내(파일 경로·명령): 저장소 루트 아래면 상대 경로로 쓴다. 절대 경로가 필요하면 localOnly 공유 금지 표시를 붙인다.
-    const diagnostics = value => maskDeep(value, { context: [ledger.result.report] });
+    const diagnostics = value => maskDeep(value, { context: [ledger.result.report], local });
     const show = path => localPathView(resolve(cwd, path), cwd);
     const marked = (value, views) => views.every(view => view.shareable) ? value : { ...value, localOnly: localOnlyNotice };
     if (options.checkDraft) {

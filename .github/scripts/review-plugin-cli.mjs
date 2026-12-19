@@ -82,7 +82,8 @@ async function changedPublicationModules(github, defaultBranch) {
 // codeFindings·reviewerCheckFailures는 판정·관리자 초안·확인 문구와 같은 유효 판정이다(원본·v2 복구·저장·현재 해석 중 항목별 최댓값,
 // 모든 검사 실패와 출처). 기록별 값은 interpretation.previous·stored·current에 따로 둔다. reviewerChecks는 판정 기록에 저장된 검사 기록이다.
 // 화면 출력에서도 리뷰어 글(원문·검사 이름·unknown 발췌·명령)의 경로·이메일·인증값을 가린다(Issue #49). 원문은 ledger에 그대로 있다.
-export function attentionOutput(result, blockers, jobLog = null, homeDir = null, interpretation = interpretStoredResult(result)) {
+// local: 최종 검사와 같은 기기 정보 규칙. 진단 출력의 재검사에만 쓴다(기기 정보 자체는 출력하지 않음).
+export function attentionOutput(result, blockers, jobLog = null, homeDir = null, interpretation = interpretStoredResult(result), local = localIdentifiers({ homeDir })) {
   return maskDeep({
     state: blockedState(blockers), published: false, blockers,
     codeFindings: interpretation.effectiveFindings, interpretation: interpretationSummary(interpretation),
@@ -90,7 +91,7 @@ export function attentionOutput(result, blockers, jobLog = null, homeDir = null,
     jobLog: jobLogSummary(jobLog, homeDir), remoteChecks: result.checks,
     note: '코드 지적 집계와 리뷰어 로컬 검사는 별개입니다. 실패를 통과로 바꾸지 않았고 환경 원인은 리뷰어 주장일 뿐 확인되지 않았습니다. 원문이 실행한 모든 명령을 나열한다는 보장이 없어 plugin job 기록도 대조했습니다. job 기록의 exit 0이 아닌 명령·미완료·확인 불가 기록은 원인을 알 수 없어 차단합니다. 자동 게시하지 않았습니다. adminDraft의 관리자 검토 초안을 확인해 관리자가 직접 판단·게시하세요.',
     result,
-  });
+  }, { local });
 }
 
 // 같은 job의 저장 기록만 조회해 로그 사본을 남긴다(리뷰 실행 아님). 저장·조회 실패는 확인 불가로 둔다.
@@ -208,7 +209,7 @@ export async function runPluginPublication({ options, gh, git, plugin, out = con
     const { result, interpretation } = stored;
     const blocked = (blockers, jobLog) => {
       const adminDraft = prepareAdminDraft({ paths, target, description: initial.state.evaluation.description, jobLog, files, local, cwd });
-      out(JSON.stringify({ ...attentionOutput(result, blockers, jobLog, homeDir, interpretation), adminDraft }, null, 2));
+      out(JSON.stringify({ ...attentionOutput(result, blockers, jobLog, homeDir, interpretation, local), adminDraft }, null, 2));
       return 2;
     };
     const existingPublication = state => {

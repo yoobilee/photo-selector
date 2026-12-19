@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { redactForPosting, redactionRules, privacyFindings, privacyFindingsDeep, secretFindings, localIdentifiers, assertNoPrivacy,
-  privacyError, privacySummary, privacyKinds, maskForDisplay, maskDeep, detectionViews, maxDecodeRounds, withheldText } from './review-privacy.mjs';
+  privacyError, privacySummary, privacyKinds, maskForDisplay, maskDeep, detectionViews, maxDecodeRounds, withheldText, withheldPersonalText } from './review-privacy.mjs';
 
 // 모든 사례는 가상 계정 `tester`·`John Smith`, 가상 호스트를 쓴다. 실제 계정·경로를 fixture에 넣지 않는다.
 // [이름, 입력, 기대 결과, 종류]
@@ -554,6 +554,8 @@ const perfInputs = [
   ['Basic 값 반복', '', 'Basic aB3 ', ''], ['URL 이스케이프 슬래시', 'a:', '\\/', 'x'],
   // 621c4b7 리뷰 High(짧은 이스케이프 사본·URL 문법 경계): 끝나지 않는 userinfo의 따옴표·`@` 반복, 이스케이프 반복.
   ['URL userinfo 따옴표', 'a://u:', "'", 'x'], ['URL userinfo @', 'a://u:', '@', '/'], ['짧은 이스케이프', '', '\\n\\t', 'x'],
+  // e1bba14 리뷰 High(명시 인증 헤더의 짧은 값): 값 앞보기가 낱말·대문자 연속에서 끝까지 읽는 경우, base64 길이가 맞지 않는 값.
+  ['명시 Bearer 낱말 값', 'Authorization: Bearer ', 'a', ' '], ['명시 Bearer 대문자 연속', 'Authorization: Bearer x', 'A', ''], ['명시 Basic 길이 불일치', 'Authorization: Basic ', 'A', 'A='],
   // 정상 입력: 완성된 경로·이메일이 섞인 문장.
   ['정상 경로 문장', '', 'see C:\\Users\\tester\\a.ts:3 and /home/dev/x and \\\\nas\\s\\Users\\bob\\y, mail a@example.com. ', ''],
 ];
@@ -749,4 +751,84 @@ test('PR #50 621c4b7 리뷰 High: URL 인증 정보는 URL 문법 경계로 찾�
     'git@github.com:org/repo.git', 'printf "a\\nb\\tc"', 'C:\\\\Users\\\\Public\\\\new', 'https://example.test/?q=a:b@c']) {
     assert.equal(secretFindings(text)['url-credential'], undefined, text);
   }
+});
+
+// ---- PR #50 e1bba14 리뷰 High(명시 인증 헤더의 짧은 값)·Medium(탐지용 사본에서만 보이는 개인정보의 진단 출력) ------------------------------
+// 합성 값(실행 중 조립). 값을 디코딩하거나 출력하지 않고, 결과에 값이 남는지만 본다.
+const r6Auth = ['Author', 'ization'].join('');
+const r6Basic = Buffer.from(['a', 'b'].join(':')).toString('base64');
+const r6Basic2 = Buffer.from(['ab', 'cd'].join(':')).toString('base64');
+const r6Bearer = ['Zq', '7', 'Xw', '2k'].join('');
+
+test('PR #50 e1bba14 리뷰 High: 명시적인 Authorization 헤더의 Basic·Bearer 값은 짧아도 모든 경로에서 막고, 헤더 없는 일반 글의 최소 길이와 자리 표시 예외는 유지한다', () => {
+  const cases = [
+    ['basic-auth', `${r6Auth}: Basic ${r6Basic}`, r6Basic], ['basic-auth', `${r6Auth}: Basic ${r6Basic2}`, r6Basic2],
+    ['basic-auth', `Proxy-${r6Auth}: basic ${r6Basic}`, r6Basic], ['bearer-token', `${r6Auth}: Bearer ${r6Bearer}`, r6Bearer],
+    ['bearer-token', `curl -H "${r6Auth}: Bearer ${r6Bearer}" https://example.test`, r6Bearer],
+  ];
+  for (const [kind, header, secret] of cases) {
+    for (const text of [header, JSON.stringify({ headers: { [r6Auth]: header.split(': ').at(-1).replace(/"[^"]*$/, '') } }), JSON.stringify(JSON.stringify({ h: header }))]) {
+      assert.ok(secretFindings(text)[kind] >= 1, `${kind} 최종 검사: ${text.length}`);
+      assert.throws(() => assertNoPrivacy({ report: text }), error => error.privacy[kind] >= 1, `${kind} 전송 전 검사`);
+      assert.ok(!maskForDisplay(text).includes(secret), `${kind} 화면 출력`);
+      assert.ok(!JSON.stringify(maskDeep({ a: [text] })).includes(secret), `${kind} 진단 출력`);
+    }
+  }
+  // 헤더 이름이 없는 일반 글: 기존 최소 길이(Basic 값 8자, Bearer 20자)를 그대로 둔다.
+  for (const text of [`Basic ${r6Basic} here`, `Bearer ${r6Bearer} here`]) assert.deepEqual(secretFindings(text), {}, text);
+  // 명백한 자리 표시만 값으로 보지 않는다(값 글자 집합 밖의 표기, `token`, `…_TOKEN`, `xxx`, 마침표만). 값이 없는 헤더도 찾지 않는다.
+  for (const value of ['Bearer <token>', 'Bearer $TOKEN', 'Bearer ${TOKEN}', 'Bearer TOKEN', 'Bearer token', 'Bearer Token', 'Bearer YOUR_TOKEN', 'Bearer ACCESS_TOKEN',
+    'Bearer xxx', 'Bearer ...', 'Bearer ***', 'Bearer [REDACTED]', 'Bearer {token}', 'Basic <base64>', 'Basic base64(user:pass)', 'Basic xxxx', 'Bearer', 'Basic', '<secret:bearer-token>']) {
+    assert.deepEqual(secretFindings(`${r6Auth}: ${value}`), {}, value);
+  }
+  assert.deepEqual(secretFindings(`the ${r6Auth}: Bearer token header and ${r6Auth} header uses Basic or Bearer`), {});
+});
+
+test('PR #50 e1bba14 리뷰 Medium: 탐지용 사본에서만 보이는 이메일·사용자 경로는 진단 출력에서 글 전체를 생략하고, 원문에서 찾은 것은 기존처럼 가린다', () => {
+  const j = (...parts) => parts.join('');
+  const cases = [
+    ['email', j('contact alice', '%40', 'example', '%2E', 'com now'), 'alice'], ['email', j('contact alice', '&#64;', 'example.com now'), 'alice'],
+    ['email', j('contact alice', '\\u0040', 'example.com now'), 'alice'], ['user-path', j('C:\\', '%55', 'sers\\qxalice\\repo'), 'qxalice'],
+  ];
+  for (const [kind, text, secret] of cases) {
+    assert.ok(privacyFindings(text)[kind] >= 1, `${kind} 최종 검사`);
+    assert.equal(maskForDisplay(text), withheldPersonalText([kind]), `${kind} 화면 출력`);
+    const printed = JSON.stringify(maskDeep({ excerpt: text, list: [{ text }] }));
+    assert.ok(!printed.includes(secret), `${kind} 진단 출력`);
+  }
+  // 원문에서 위치를 특정할 수 있으면 글 전체를 생략하지 않고 기존처럼 가린다.
+  const plain = 'contact alice@example.com now';
+  assert.ok(!maskForDisplay(plain).includes('alice@') && !maskForDisplay(plain).startsWith('[출력 생략'));
+  // 개인정보가 없는 글은 그대로 보인다.
+  for (const text of ['see %20 and &amp; in docs', 'Contact: support at example dot com', '~/repo/file.mjs']) assert.equal(maskForDisplay(text), text);
+});
+
+test('PR #50 e1bba14 후속: 명시적인 Authorization 문맥은 소문자·첫 글자 대문자·1자·낱말 모양 값도 막고, 자리 표시 예외는 명백한 형식에만 둔다', () => {
+  const j = (...parts) => parts.join('');
+  const values = [['Basic', 'abcd'], ['Basic', 'Wxyz'], ['Basic', j('qw', 'ertyui')], ['Basic', Buffer.from(j('a', ':')).toString('base64')], ['Basic', 'auth'],
+    ['Bearer', j('qw', 'erty')], ['Bearer', j('Qw', 'erty')], ['Bearer', 'q'], ['Bearer', j('ab', '-cd')], ['Bearer', 'access_token'], ['Bearer', 'tokens'], ['Bearer', 'TOKEN2'], ['Bearer', 'xx']];
+  for (const [scheme, value] of values) {
+    for (const text of [`${r6Auth}: ${scheme} ${value}`, `Proxy-${r6Auth}: ${scheme} ${value}`, JSON.stringify({ [r6Auth]: `${scheme} ${value}` }),
+      JSON.stringify(JSON.stringify({ h: `${r6Auth}: ${scheme} ${value}` }))]) {
+      const kind = scheme === 'Basic' ? 'basic-auth' : 'bearer-token';
+      assert.ok(secretFindings(text)[kind] >= 1, `${scheme} ${value.length}자: ${text.length}`);
+      assert.throws(() => assertNoPrivacy({ report: text }), error => error.privacy[kind] >= 1);
+      assert.ok(!maskForDisplay(text).includes(` ${value}`), `${scheme} ${value.length}자 화면 출력`);
+    }
+  }
+  // 헤더 이름 없는 일반 글의 기존 최소 길이·추정 정책은 그대로다.
+  for (const text of ['Basic abcd here', 'Bearer qwerty here', 'Basic auth is used', 'the Bearer token']) assert.deepEqual(secretFindings(text), {}, text);
+});
+
+test('PR #50 e1bba14 후속: 진단 출력 재검사도 최종 검사와 같은 기기 정보 규칙(계정·호스트 이름)을 쓰고, 기기 정보는 출력하지 않는다', () => {
+  const local = localIdentifiers({ homeDir: 'C:\\Users\\qxacct7', hostname: 'qxhost-77' });
+  for (const text of ['The reviewer qxacct7 saw this.', 'Ran on qxhost-77 today.']) {
+    assert.ok(privacyKinds(privacyFindings(text, { local })).length, '최종 검사');
+    const shown = maskForDisplay(text, { local });
+    assert.ok(shown.startsWith('[출력 생략: 개인정보 형식(local-') && !shown.includes('qxacct7') && !shown.includes('qxhost-77'), shown);
+    assert.ok(!JSON.stringify(maskDeep({ a: [text] }, { local })).match(/qxacct7|qxhost-77/));
+    // 기기 정보를 넘기지 않으면 이전과 같다(호출 쪽에서 넘김).
+    assert.equal(maskForDisplay(text), text);
+  }
+  assert.equal(maskForDisplay('nothing local here', { local }), 'nothing local here');
 });

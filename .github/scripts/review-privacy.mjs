@@ -210,6 +210,16 @@ const quoteMark = String.raw`\\{0,3}["']`;
 const basicGap = String.raw`(?:\s|\\[nrt])+`;
 const basicHeader = String.raw`\b${anyCase('authorization')}(?:${quoteMark}\s*[:=,]|\s*[:=])(?:\s|\\[nrt]|${quoteMark})*${anyCase('basic')}${basicGap}[A-Za-z0-9+/]{8,}={0,2}`;
 const basicValue = String.raw`\b${anyCase('basic')}${basicGap}(?=[A-Za-z0-9+/]*(?:[0-9+/]|[a-z][A-Z]|=))(?:[A-Za-z0-9+/]{4}){2,}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?(?![A-Za-z0-9+/=])`;
+// 명시적인 인증 헤더 문맥(헤더 이름 `Authorization`·`Proxy-Authorization` 뒤 scheme): 값이 짧아도 찾는다(e1bba14 리뷰 High: `a:b`의 Basic 값 4자,
+// 20자 미만 Bearer 값을 놓쳤다). 헤더 이름 없이 값만으로 추정하는 위 규칙과 일반 글 Bearer 규칙(20자 이상)의 최소 길이는 그대로 둔다.
+// 값의 길이·대소문자·숫자 구성으로 제외하지 않는다(낱말처럼 보이는 값도 인증값일 수 있음). 값 글자 집합 밖의 자리 표시(`<token>`·`$TOKEN`·
+// `${TOKEN}`·`{token}`·`[REDACTED]`·`***`)는 값으로 읽히지 않는다. 값 글자로 쓴 자리 표시는 명백한 것만 뺀다: `token`(대소문자 무관),
+// `YOUR_TOKEN`처럼 대문자·밑줄로 `TOKEN`에 이르는 이름, `xxx`처럼 x만 3자 이상, 마침표만. 그 밖의 설명 낱말(`auth`·`access_token` 등)은 보수적으로 막는다.
+// Basic은 base64 길이(4의 배수, 패딩 포함)가 맞는 값만 본다(`base64(user:pass)` 같은 설명은 길이가 맞지 않음).
+const authHeaderName = String.raw`\b${anyCase('authorization')}(?:${quoteMark}\s*[:=,]|\s*[:=])(?:\s|\\[nrt]|${quoteMark})*`;
+const placeholderValue = end => String.raw`(?!(?:${anyCase('token')}|(?:[A-Z][A-Z0-9]*_)*TOKEN|[xX]{3,}|\.+)(?![${end}]))`;
+const basicShort = String.raw`${authHeaderName}${anyCase('basic')}${basicGap}${placeholderValue('A-Za-z0-9+/=')}(?:(?:[A-Za-z0-9+/]{4})+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?|[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)(?![A-Za-z0-9+/=])`;
+const bearerShort = String.raw`${authHeaderName}${anyCase('bearer')}${basicGap}${placeholderValue('A-Za-z0-9._~+/=-')}[A-Za-z0-9._~+/-]+=*`;
 const secretRules = [
   ['github-token', /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g],
   ['api-key', /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}/g],
@@ -218,8 +228,8 @@ const secretRules = [
   ['slack-token', /\bxox[abprs]-[A-Za-z0-9-]{10,}/g],
   ['aws-key', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g],
   ['private-key', privateKeyMarks],
-  ['bearer-token', /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*/gi],
-  ['basic-auth', new RegExp(`${basicHeader}|${basicValue}`, 'g')],
+  ['bearer-token', new RegExp(String.raw`${bearerShort}|\b${anyCase('bearer')}\s+[A-Za-z0-9._~+/-]{20,}=*`, 'g')],
+  ['basic-auth', new RegExp(`${basicHeader}|${basicShort}|${basicValue}`, 'g')],
   ['jwt', /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g],
   // 경계는 URL 문법으로 정한다(621c4b7 리뷰 High: 작은따옴표를 끝으로 보아 `'`가 든 비밀번호를 놓쳤다). 작은따옴표·`!$&()*+,;=` 등은 userinfo에 쓸 수
   // 있는 글자라 끝으로 보지 않는다. 공백·`/`(authority 끝), URL에 그대로 쓸 수 없는 `"`·backtick에서 끝난다. 사용자 이름은 첫 `:`까지(그 안의 `@`
@@ -393,8 +403,10 @@ export function assertNoPrivacy(value, options = {}, code = 'review-privacy-bloc
 // 개인 키는 BEGIN부터 같은 종류의 END까지 블록 전체를 `<secret:private-key>`로 바꾼다. END 없는 BEGIN, BEGIN 없는 END처럼 범위를 확정할 수
 // 없는 조각이 남거나, 가린 뒤에도 인증값 형식(인코딩된 형식 포함)이 남으면 그 글 전체를 표시하지 않는다.
 export const withheldText = kinds => `[출력 생략: 인증값 형식(${kinds.join(', ')})이 있어 이 글 전체를 표시하지 않음]`;
+export const withheldPersonalText = kinds => `[출력 생략: 개인정보 형식(${kinds.join(', ')})이 있어 이 글 전체를 표시하지 않음]`;
 const danglingKeyMarks = text => scanPrivateKeys(text).dangling;
-export function maskForDisplay(text) {
+// local: 이 기기의 홈·계정·호스트 이름 규칙(localIdentifiers). 최종 검사와 같은 문맥으로 다시 검사할 때만 쓰고 출력에는 넣지 않는다.
+export function maskForDisplay(text, { local = [] } = {}) {
   const original = String(text);
   const keys = scanPrivateKeys(original);
   if (keys.dangling.length) return withheldText(['private-key']);
@@ -402,7 +414,11 @@ export function maskForDisplay(text) {
   for (const [kind, pattern] of secretRules) value = value.replace(pattern, `<secret:${kind}>`);
   const left = privacyKinds(secretFindings(value));
   if (left.length) return withheldText(left);
-  return redactForPosting(value).text;
+  // 비식별화 뒤 최종 검사와 같은 검사(탐지용 사본 포함)를 한 번 더 한다. 인코딩된 이메일·경로처럼 사본에서만 보여 원문에서 위치를 특정할 수 없는
+  // 개인정보가 남으면 글 전체를 생략한다(e1bba14 리뷰 Medium: 최종 검사는 막았지만 진단 출력은 그대로 보였다).
+  const shown = redactForPosting(value).text;
+  const personal = privacyKinds(privacyFindings(shown, { local }));
+  return personal.length ? withheldPersonalText(personal) : shown;
 }
 
 // 원문(문맥)에서 찾은 인증값의 값 부분 조각(8자). 요약·축약(예: parser 발췌 197자)·분리·키/값 나눔으로 형식이 깨져 단독으로는 찾을 수 없는
@@ -445,7 +461,7 @@ const keyMaterial = text => [...String(text).matchAll(/[A-Za-z0-9+/]{40,}/g)].so
 // - 출력 자료(또는 context로 넘긴 원문)에 개인 키 표시가 하나라도 있으면 키 본문처럼 보이는 글도 가린다.
 // - 가린 뒤에도 원문·출력 자료 전체(문자열 목록, JSON 직렬화)에서 찾은 인증값의 조각(8자 이상)이 남은 글은 전체를 표시하지 않는다.
 //   축약된 발췌, 키와 값이 나뉜 객체, 여러 원소로 나뉜 글처럼 단독으로는 형식이 깨진 인증값도 원래 위치의 문맥으로 찾는다.
-export function maskDeep(value, { context = [] } = {}) {
+export function maskDeep(value, { context = [], local = [] } = {}) {
   const sources = [...collectStrings(value), ...context.map(String)];
   const keyContext = sources.some(text => Boolean(secretFindings(text)['private-key']));
   // 구분 없이 이은 글은 쓰지 않는다(이웃한 키·값이 개인 키·토큰 연속에 붙어 일반 글까지 조각이 됨). 원소에 나뉜 인증값은 원래 글을 context로 넘겨 찾는다.
@@ -453,7 +469,7 @@ export function maskDeep(value, { context = [] } = {}) {
   try { serialized = JSON.stringify(value) ?? ''; } catch { serialized = ''; }
   const fragments = secretFragmentSet([...sources, sources.join('\n'), serialized]);
   const display = text => {
-    const masked = maskForDisplay(text);
+    const masked = maskForDisplay(text, { local });
     const kind = fragmentKind(masked, fragments);
     return kind ? withheldText([kind]) : masked;
   };

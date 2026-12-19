@@ -2290,3 +2290,43 @@ test('PR #50 621c4b7 리뷰 High: 리뷰 원문이 이스케이프 공백 Bearer
     assert.ok(readFileSync(s.ledgerPath, 'utf8').includes(secret), `${kind}: 원본 ledger 보존`);
   }
 });
+
+test('PR #50 e1bba14 리뷰 High·Medium: 리뷰 원문이 짧은 명시 Authorization 값·인코딩된 이메일을 인용하면 관리자 초안을 만들지 않고 진단 출력에도 남지 않는다', async t => {
+  const basic = Buffer.from(['a', 'b'].join(':')).toString('base64');
+  const bearer = ['Zq', '7', 'Xw', '2k'].join('');
+  const auth = ['Author', 'ization'].join('');
+  const quoted = [
+    ['basic-auth', `[P1] Example: \`${auth}: Basic ${basic}\` is missed.`, `Basic ${basic}`],
+    ['bearer-token', `[P1] Example: \`${auth}: Bearer ${bearer}\` is missed.`, bearer],
+    ['email', `[P2] Example: \`${['alice', '%40', 'example', '%2E', 'com'].join('')}\` is shown.`, 'alice'],
+  ];
+  for (const [kind, report, secret] of quoted) {
+    const s = await setup(t, { report, log: cleanJobLog(report) });
+    assert.equal(await s.publish(), 2);
+    const out = s.outputs[0];
+    assert.ok(out.blockers.includes('privacy'), kind);
+    assert.equal(out.adminDraft.state, 'privacy-blocked', kind); assert.match(out.adminDraft.reason, new RegExp(kind));
+    assert.deepEqual(s.files().filter(name => name.includes('.attention-')), [], kind);
+    assert.ok(!JSON.stringify(s.outputs).includes(secret), `${kind}: wrapper 출력`);
+    assert.equal(await s.attention(), 1);
+    writeFileSync(join(s.directory, 'draft.md'), report);
+    assert.equal(await s.attention('--check-draft', join(s.directory, 'draft.md')), 1);
+    assert.ok(![...s.cliErr, JSON.stringify(s.cliOut)].join('\n').includes(secret), `${kind}: review:attention 출력`);
+    assert.deepEqual(writes(s.ghCalls), []); assert.equal(s.f.dispatches.length, 0);
+    assert.ok(readFileSync(s.ledgerPath, 'utf8').includes(report.slice(0, 20)), `${kind}: 원본 ledger 보존`);
+  }
+});
+
+test('PR #50 e1bba14 후속: review:publish·review:attention 진단 출력은 리뷰 원문에 든 이 기기의 계정·호스트 이름을 출력하지 않는다', async t => {
+  for (const report of [`[P2] Example: the account tester appears in a log. Run on ${fixtureHost}.`]) {
+    const s = await setup(t, { report, log: cleanJobLog(report) });
+    assert.equal(await s.publish(), 2);
+    const printed = JSON.stringify(s.outputs);
+    assert.ok(!/\btester\b/.test(printed) && !printed.includes(fixtureHost), 'wrapper 출력');
+    assert.equal(s.outputs[0].adminDraft.state, 'privacy-blocked');
+    await s.attention();
+    const shown = [...s.cliErr, JSON.stringify(s.cliOut)].join('\n');
+    assert.ok(!/\btester\b/.test(shown) && !shown.includes(fixtureHost), 'review:attention 출력');
+    assert.deepEqual(writes(s.ghCalls), []); assert.equal(s.f.dispatches.length, 0);
+  }
+});
