@@ -374,7 +374,9 @@ test('검색 명령·파이프 명령이 있어도 초안은 실행으로 집계
   const row = draft.split('\n').find(line => line.includes('Tee-Object'));
   assert.equal(row, '| 2026-11-21T09:10:30.000Z | `npm run test \\| Tee-Object output.log` | exit 1 (failed) |');
   assert.equal(row.replace(/\\\|/g, '').split('|').length - 1, 4);
-  assert.match(draft, /- 완료 기록 없음: `npm run build \| Out-Null`/);
+  // 기대값 변경(PR #50 386f7c2 리뷰 High): 완료 기록 없는 명령은 축약 원문 대신 개수만 쓴다. 원문은 로컬 로그 사본에 그대로 있다.
+  assert.match(draft, /- 완료 기록 없는 명령 1건은 생략했습니다/);
+  assert.ok(!draft.includes('Out-Null'));
 });
 
 test('초안은 명령 목록이 많아도 GitHub 댓글 상한 안에 들어가고 원문·marker·대상은 유지', async t => {
@@ -2243,4 +2245,23 @@ test('PR #50 재리뷰 통합: 개인 키·Basic 인증값이 여러 job 기록�
   assert.deepEqual(writes(s.ghCalls), []); assert.equal(s.f.dispatches.length, 0);
   assertNone(JSON.stringify(s.ghCalls), leaks, 'gh 호출');
   assert.equal(readFileSync(s.ledgerPath, 'utf8'), ledgerText);
+});
+
+test('PR #50 386f7c2 리뷰 High: 160자를 넘는 완료 기록 없는·확인 불가 명령의 인증값이 축약으로 형식이 깨져도 관리자 초안에 비밀번호 일부가 남지 않는다', () => {
+  // 가짜 값(실행 중 조립). 리뷰 재현과 같은 형태: 앞에 긴 글이 있어 축약 경계가 인증 정보 중간에 온다.
+  const pass = ['Fake', 'Secret', 'Value', 'Zz9'].join('');
+  const command = ['echo ', 'x'.repeat(120), ' https://', 'alice', ':', pass, '@localhost/'].join('');
+  const clean = interpretStoredResult({ v: 4, findings: { critical: 0, high: 0, medium: 0, low: 0, unknown: 0 }, reviewerChecks: [], report: splitReport });
+  const result = { v: 4, report: splitReport, reviewerChecks: [], checks: [], findings: clean.effectiveFindings,
+    source: { jobId: 'job-1', threadId: 't', turnId: 'u', startedAt: 'x', completedAt: 'y', outputHash: 'e'.repeat(64) } };
+  for (const where of ['unfinished', 'ambiguous']) {
+    const jobLog = { status: 'captured', logSha256: 'f'.repeat(64), capturedAt: 'z', commands: [], unfinished: [], ambiguous: [], completion: { reviewStarted: true, reviewOutput: true, finalOutput: true }, logSecretKinds: [] };
+    jobLog[where].push(command, 'node probe-unfinished-marker.mjs');
+    const draft = buildAttentionDraft({ target: { repository: 'owner/repo', number: 1, head: 'a'.repeat(40), base: 'b'.repeat(40), fingerprint: 'c'.repeat(64), policySha: 'd'.repeat(40) },
+      risk: 'high', implementedBy: 'claude', result, blockers: ['job-log-incomplete'], ledger: { path: 'x.json', ledgerHash: '0'.repeat(64) }, jobLog, interpretation: clean });
+    assert.ok(!draft.body.includes(pass.slice(0, 6)) && !draft.body.includes('alice') && !draft.body.includes('probe-unfinished-marker'), where);
+    assert.match(draft.body, where === 'unfinished' ? /완료 기록 없는 명령 2건은 생략했습니다/ : /확인 불가 줄 2건은 생략했습니다/, where);
+    // 원본 기록은 바꾸지 않는다(로컬 사본에서 관리자가 직접 확인).
+    assert.equal(jobLog[where][0], command);
+  }
 });

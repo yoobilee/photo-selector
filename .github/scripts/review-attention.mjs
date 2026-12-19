@@ -683,10 +683,10 @@ export function buildAttentionDraft(input, listLimit = maxListedCommands) {
       for (const item of jobLog.commands.slice(0, listLimit)) lines.push(`| ${item.at} | ${cellCode(item.command)} | ${exitText(item)} |`);
       if (jobLog.commands.length > listLimit) lines.push('', `- 완료 기록 명령 ${jobLog.commands.length - listLimit}건은 생략했습니다. 로그 사본에서 확인하세요.`);
     } else lines.push('- 완료 기록이 있는 명령이 없습니다.');
-    for (const item of jobLog.unfinished.slice(0, listLimit)) lines.push(`- 완료 기록 없음: ${code(clip(item))}`);
-    if (jobLog.unfinished.length > listLimit) lines.push(`- 완료 기록 없는 명령 ${jobLog.unfinished.length - listLimit}건은 생략했습니다.`);
-    for (const item of jobLog.ambiguous.slice(0, listLimit)) lines.push(`- 확인 불가(리뷰어 글 블록 이후, 실행 기록으로 세지 않음): ${code(clip(item))}`);
-    if (jobLog.ambiguous.length > listLimit) lines.push(`- 확인 불가 줄 ${jobLog.ambiguous.length - listLimit}건은 생략했습니다.`);
+    // 완료 기록 없는 명령·확인 불가 줄은 원문 대신 개수만 쓴다. 길이 제한으로 축약하면 인증값 형식이 깨져 최종 검사가
+    // 남은 비밀번호 앞부분을 찾지 못했다(PR #50 386f7c2 리뷰 High). 원문은 관리자가 로컬 로그 사본에서 직접 확인한다.
+    if (jobLog.unfinished.length) lines.push(`- 완료 기록 없는 명령 ${jobLog.unfinished.length}건은 생략했습니다. 원문은 로컬 로그 사본에서 확인하세요.`);
+    if (jobLog.ambiguous.length) lines.push(`- 확인 불가 줄 ${jobLog.ambiguous.length}건은 생략했습니다(리뷰어 글 블록 이후, 실행 기록으로 세지 않음). 원문은 로컬 로그 사본에서 확인하세요.`);
   } else lines.push(`- 확인 불가: ${jobLog.reason}`);
   lines.push('', '## 5. 표준 검사별 실행 기록 (미실행·확인 불가 포함)', '', '| 검사 | 명령 | job 실행 기록 |', '|---|---|---|');
   for (const [name, command] of standardChecks) {
