@@ -2265,3 +2265,28 @@ test('PR #50 386f7c2 리뷰 High: 160자를 넘는 완료 기록 없는·확인 
     assert.equal(jobLog[where][0], command);
   }
 });
+
+test('PR #50 621c4b7 리뷰 High: 리뷰 원문이 이스케이프 공백 Bearer 값·작은따옴표 URL 인증 정보를 인용하면 관리자 초안을 만들지 않고 게시·dispatch도 없다', async t => {
+  const token = ['Qw3rTy7uIoP9aSdF', '2gHjK5lZxC8vBnM1'].join('');
+  const pass = ['Fa', 'ke', 'Pw', '9x'].join('');
+  const quoted = [
+    ['bearer-token', `[P1] Example: \`${['Bea', 'rer'].join('')}\\t${token}\` is missed.`, token],
+    ['url-credential', `[P1] Example: \`${['https://', 'alice:', "pa'", pass, '@internalhost/repo'].join('')}\` is missed.`, pass],
+  ];
+  for (const [kind, report, secret] of quoted) {
+    const s = await setup(t, { report, log: cleanJobLog(report) });
+    assert.equal(await s.publish(), 2);
+    const out = s.outputs[0];
+    assert.ok(out.blockers.includes('privacy'), kind);
+    assert.equal(out.adminDraft.state, 'privacy-blocked', kind); assert.match(out.adminDraft.reason, new RegExp(kind));
+    assert.deepEqual(s.files().filter(name => name.includes('.attention-')), [], kind);
+    assert.ok(!JSON.stringify(s.outputs).includes(secret.slice(0, 8)), `${kind}: wrapper 출력`);
+    // review:attention(--check-draft 포함)도 같은 최종 검사로 거부한다.
+    assert.equal(await s.attention(), 1);
+    writeFileSync(join(s.directory, 'draft.md'), report);
+    assert.equal(await s.attention('--check-draft', join(s.directory, 'draft.md')), 1);
+    assert.ok(![...s.cliErr, JSON.stringify(s.cliOut)].join('\n').includes(secret.slice(0, 8)), `${kind}: review:attention 출력`);
+    assert.deepEqual(writes(s.ghCalls), []); assert.equal(s.f.dispatches.length, 0);
+    assert.ok(readFileSync(s.ledgerPath, 'utf8').includes(secret), `${kind}: 원본 ledger 보존`);
+  }
+});

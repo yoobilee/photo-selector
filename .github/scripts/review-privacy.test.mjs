@@ -552,6 +552,8 @@ const perfInputs = [
   // cdb3250 재리뷰 후속(Basic 인증값·이스케이프 슬래시 URL 인증 정보 규칙): 헤더 뒤 공백·따옴표·이스케이프 줄바꿈 반복, 끝나지 않는 값.
   ['Basic 헤더 뒤 공백', 'Authorization:', ' ', 'x'], ['Basic 헤더 이스케이프 따옴표', 'Authorization', '\\"', ':'], ['Basic 이스케이프 줄바꿈', 'Authorization:', '\\n ', 'Basic'],
   ['Basic 값 반복', '', 'Basic aB3 ', ''], ['URL 이스케이프 슬래시', 'a:', '\\/', 'x'],
+  // 621c4b7 리뷰 High(짧은 이스케이프 사본·URL 문법 경계): 끝나지 않는 userinfo의 따옴표·`@` 반복, 이스케이프 반복.
+  ['URL userinfo 따옴표', 'a://u:', "'", 'x'], ['URL userinfo @', 'a://u:', '@', '/'], ['짧은 이스케이프', '', '\\n\\t', 'x'],
   // 정상 입력: 완성된 경로·이메일이 섞인 문장.
   ['정상 경로 문장', '', 'see C:\\Users\\tester\\a.ts:3 and /home/dev/x and \\\\nas\\s\\Users\\bob\\y, mail a@example.com. ', ''],
 ];
@@ -702,4 +704,49 @@ test('PR #50 재리뷰 후속: 축약·분리로 형식이 깨진 인증값 조�
   assert.ok(!split.includes(token.slice(20)) && !split.includes(token.slice(4, 20)), split);
   // 문맥에 인증값이 없으면 일반 글은 그대로 보인다(8자 조각이 우연히 같은 글만 생략될 수 있음: 한계).
   assert.equal(maskDeep({ text: 'plain words only' }, { context: ['nothing secret here'] }).text, 'plain words only');
+});
+
+// ---- PR #50 621c4b7 리뷰 High 2건: 이스케이프 공백·URL 인증 정보 경계 ---------------------------------------------------------
+// 합성 값(실행 중 조립). 결과에 값의 앞 8자가 남는지만 본다.
+const r5Token = ['Qw3rTy7uIoP9aSdF', '2gHjK5lZxC8vBnM1'].join('');
+const r5Pass = ['Fa', 'ke', 'Pw', '9x'].join('');
+const r5Bearer = ['Bea', 'rer'].join('');
+const r5Url = (user, pass, host = 'internalhost') => ['https://', user, ':', pass, '@', host, '/repo'].join('');
+const r5Leaks = (text, secret) => text.includes(secret.slice(0, 8));
+const r5Blocked = (text, kind, secret) => {
+  assert.ok(secretFindings(text)[kind] >= 1, `최종 검사: ${kind}`);
+  assert.throws(() => assertNoPrivacy({ report: text }), error => error.privacy[kind] >= 1, `전송 전 검사: ${kind}`);
+  assert.ok(!r5Leaks(maskForDisplay(text), secret), `화면 출력: ${kind}`);
+  assert.ok(!r5Leaks(JSON.stringify(maskDeep({ a: [{ text }] })), secret), `진단 출력: ${kind}`);
+};
+
+test('PR #50 621c4b7 리뷰 High: 이스케이프 공백(`\\t`·`\\n`·`\\r\\n`·이중 이스케이프) 뒤 Bearer 값은 탐지용 사본에서 실제 공백과 같게 찾는다', () => {
+  const bs = '\\';
+  for (const gap of [`${bs}t`, `${bs}n`, `${bs}r${bs}n`, `${bs}${bs}n`, `${bs}n${bs}t`, ` ${bs}t `, '\t', '\n']) {
+    r5Blocked(`header ${r5Bearer}${gap}${r5Token} end`, 'bearer-token', r5Token);
+    r5Blocked(JSON.stringify({ Authorization: `${r5Bearer}${gap}${r5Token}` }), 'bearer-token', r5Token);
+  }
+  // 같은 원인의 인접 변형: 이스케이프 따옴표·슬래시도 같은 사본에서 풀린다.
+  r5Blocked(`{\\"u\\":\\"${r5Url('alice', r5Pass).replace(/\//g, '\\/')}\\"}`, 'url-credential', r5Pass);
+});
+
+test('PR #50 621c4b7 리뷰 High: URL 인증 정보는 URL 문법 경계로 찾는다(작은따옴표·`@`가 든 사용자 이름·비밀번호, 점 없는 호스트)', () => {
+  const cases = [
+    ['비밀번호 작은따옴표', r5Url('alice', `pa'${r5Pass}`)], ['사용자 작은따옴표', r5Url("o'neil", r5Pass)],
+    ['비밀번호 안 @', r5Url('alice', `p@${r5Pass}`)], ['사용자 안 @', r5Url('al@ice', r5Pass)],
+    ['이스케이프 작은따옴표', `'${r5Url('alice', `pa\\'${r5Pass}`)}'`], ['sub-delims', r5Url('alice', `!$&()*+,;=${r5Pass}`)],
+    ['점 있는 호스트', r5Url('alice', `pa'${r5Pass}`, 'internal.example.test')], ['포트', r5Url('alice', `pa'${r5Pass}`, 'internalhost:8443')],
+  ];
+  for (const [name, url] of cases) for (const text of [url, `see "${url}" here`, JSON.stringify({ url })]) {
+    assert.ok(secretFindings(text)['url-credential'] >= 1, name);
+    assert.throws(() => assertNoPrivacy({ report: text }), error => error.privacy['url-credential'] >= 1, name);
+    assert.ok(!r5Leaks(maskForDisplay(text), r5Pass), `${name}: 화면 출력`);
+  }
+  // 비밀번호 안의 `@` 뒤가 화면 출력에 남지 않는다(마지막 `@`까지 가림).
+  assert.ok(!maskForDisplay(r5Url('alice', `p@${r5Pass}`)).includes(r5Pass));
+  // 인증 정보가 없는 URL은 찾지 않는다.
+  for (const text of ['https://internalhost:8080/path', 'ssh://git@github.com:22/org/repo', 'https://user@internalhost/repo', "it's https://example.test/a'b",
+    'git@github.com:org/repo.git', 'printf "a\\nb\\tc"', 'C:\\\\Users\\\\Public\\\\new', 'https://example.test/?q=a:b@c']) {
+    assert.equal(secretFindings(text)['url-credential'], undefined, text);
+  }
 });

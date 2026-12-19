@@ -221,9 +221,12 @@ const secretRules = [
   ['bearer-token', /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*/gi],
   ['basic-auth', new RegExp(`${basicHeader}|${basicValue}`, 'g')],
   ['jwt', /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g],
+  // 경계는 URL 문법으로 정한다(621c4b7 리뷰 High: 작은따옴표를 끝으로 보아 `'`가 든 비밀번호를 놓쳤다). 작은따옴표·`!$&()*+,;=` 등은 userinfo에 쓸 수
+  // 있는 글자라 끝으로 보지 않는다. 공백·`/`(authority 끝), URL에 그대로 쓸 수 없는 `"`·backtick에서 끝난다. 사용자 이름은 첫 `:`까지(그 안의 `@`
+  // 포함), 비밀번호는 authority 안의 마지막 `@`까지 읽는다(브라우저 URL 해석과 같은 쪽, 비밀번호 안의 `@` 뒤가 남지 않게).
   // URL scheme은 32자까지만 본다(긴 `a.a.a…` 글에서 위치마다 끝까지 읽는 제곱 시간 방지). JSON 이스케이프 슬래시(`:\/\/`, 이중 이스케이프 포함)도
   // 받는다(cdb3250 재리뷰 후속 점검: 이스케이프 슬래시 뒤 사용자 이름·비밀번호와 이메일 모양이 아닌 호스트는 이메일 규칙에도 걸리지 않아 그대로 남았다).
-  ['url-credential', /\b[a-z][a-z0-9+.-]{0,31}:(?:\\{0,3}\/){2}[^\s\/:@"'`\\]+:[^\s\/@"'`]+@/gi],
+  ['url-credential', /\b[a-z][a-z0-9+.-]{0,31}:(?:\\{0,3}\/){2}[^\s\/:"`\\]+:[^\s\/"`]*@/gi],
 ];
 
 const countMatches = (text, pattern) => {
@@ -264,14 +267,18 @@ export function redactForPosting(text) {
   return { text: value, counts, rules: redactionRules };
 }
 
-// 탐지용 사본. 알려진 인코딩을 한 번에 한 겹씩 푼다(JSON \uXXXX, HTML 숫자·일부 이름 엔티티, URL %XX, 유니코드 NFKC 정규화).
+// 탐지용 사본. 알려진 인코딩을 한 번에 한 겹씩 푼다(JSON·JS 짧은 이스케이프 `\n`·`\r`·`\t`·`\"`·`\'`·`\/`·`\\`, JSON \uXXXX, HTML 숫자·일부 이름 엔티티,
+// URL %XX, 유니코드 NFKC 정규화). 짧은 이스케이프를 여기서 풀어 모든 규칙이 실제 공백·따옴표·슬래시와 같은 글을 본다(621c4b7 리뷰 High: 규칙마다
+// 이스케이프 표현을 따로 받다가 Bearer의 `\t`·`\n`을 놓쳤다). 원문에서 가릴 수 없고 사본에서만 찾은 인증값은 진단 출력에서 글 전체를 생략한다.
 // 최대 maxDecodeRounds번까지만 풀고, 그래도 계속 바뀌면 exceeded로 알린다(검사 쪽에서 `encoding-depth`로 차단). 게시용 글에는 쓰지 않는다.
 export const maxDecodeRounds = 3;
 const namedEntities = new Map(Object.entries({ bsol: '\\', sol: '/', colon: ':', commat: '@', period: '.', lowbar: '_', amp: '&', lt: '<', gt: '>',
   quot: '"', apos: "'", tilde: '~', lpar: '(', rpar: ')', num: '#', percnt: '%', verbar: '|', hyphen: '-', dash: '-', nbsp: ' ' }));
 const fromCode = (value, fallback) => Number.isInteger(value) && value >= 0 && value <= 0x10FFFF ? String.fromCodePoint(value) : fallback;
+const shortEscapes = { n: '\n', r: '\r', t: '\t' };
 function decodeOnce(text) {
   return text
+    .replace(/\\(["'\/\\nrt])/g, (_match, letter) => shortEscapes[letter] ?? letter)
     .replace(/\\u([0-9A-Fa-f]{4})/g, (_match, hex) => String.fromCharCode(parseInt(hex, 16)))
     .replace(/&#(\d{1,7});/g, (match, digits) => fromCode(Number(digits), match))
     .replace(/&#[xX]([0-9A-Fa-f]{1,6});/g, (match, hex) => fromCode(parseInt(hex, 16), match))
