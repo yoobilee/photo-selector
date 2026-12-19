@@ -681,7 +681,8 @@ test('PR #50 재리뷰 후속: Basic 외 기존 인증값 형식도 JSON·이스
     }
   }
   // 재현: JSON 이스케이프 슬래시(`:\/\/`)의 URL 인증 정보는 이메일 모양이 아닌 호스트(localhost:8080)에서 어떤 규칙에도 걸리지 않았다.
-  const escaped = `{"u":"https:\\/\\/fakeuser:${pass}@localhost:8080\\/x"}`;
+  // 소스에 인증값 형식 문자열이 생기지 않게 조각을 이어 만든다.
+  const escaped = ['{"u":"https:\\/\\/fakeuser:', pass, '@localhost:8080\\/x"}'].join('');
   assert.ok(secretFindings(escaped)['url-credential'] >= 1);
   assert.ok(!maskForDisplay(escaped).includes(pass));
   assert.throws(() => assertNoPrivacy({ r: escaped }), error => error.privacy['url-credential'] >= 1);
