@@ -4,7 +4,7 @@ import { canonical, same, validatePluginResult, localReportsForTarget, verifyEvi
 import { decide, isReportBody, normalizeNewlines, parseConfirmation, reportHash, sha256 } from './review-gate-core.mjs';
 import { permissionReader } from './review-gate.mjs';
 import { analyzeReviewText, explainReviewText, parserVersion, unknownReasonText } from './review-result-parser.mjs';
-import { redactForPosting, redactionRules, privacyFindings, privacyFindingsDeep, secretFindings, privacyKinds, privacyError, maskForDisplay } from './review-privacy.mjs';
+import { redactForPosting, redactionRules, privacyFindings, privacyFindingsDeep, secretFindings, privacyKinds, privacyError, maskForDisplay, withheldText } from './review-privacy.mjs';
 
 // 자동 게시가 차단된 독립 리뷰(unknown·리뷰어 로컬 검사 실패)를 관리자가 판단할 수 있게 자료를 준비한다.
 // 기존 완료 ledger와 plugin job 기록은 읽기만 한다. 모델 호출·게시 요청·댓글 작성·승인을 하지 않는다.
@@ -393,7 +393,26 @@ export function parseJobCommands(log, report = null) {
     const started = startedLine.exec(line);
     if (started) unfinished.push(started[2]);
   }
-  return { commands, unfinished, ambiguous, completion: jobCompletion(lines, report) };
+  // 명령별로 나누기 전에 원본 로그 전체의 인증값 종류를 남긴다(값은 남기지 않음). 개인 키 표시가 리뷰어 글 블록에만 있어도 문맥으로 쓴다.
+  return { commands, unfinished, ambiguous, completion: jobCompletion(lines, report), logSecretKinds: privacyKinds(secretFindings(log)) };
+}
+
+// 명령 기록을 요약·축약하기 전에 job 로그 전체 기준으로 인증값 문맥을 본다(cdb3250 리뷰 Medium).
+// - 개인 키 표시가 로그 어디에든(명령·완료 기록 없는 명령·리뷰어 글) 있으면 키 본문이 표시 없는 다른 명령에 따로 있을 수 있다.
+//   표시만 가리고 본문을 남기지 않도록, 키의 범위를 안전하게 정할 수 없는 것으로 본다.
+// - 명령 하나씩으로는 찾지 못하고 기록을 이어야 찾는 인증값은 여러 기록에 나뉜 것이다.
+// 결과(종류 목록)가 비어 있지 않으면 진단 출력은 명령 글을 모두 생략하고, 게시용 초안은 최종 검사에서 차단한다.
+export function jobLogSecretContext(jobLog) {
+  if (jobLog?.status !== 'captured') return [];
+  const records = [...jobLog.commands.map(item => item.command), ...jobLog.unfinished, ...jobLog.ambiguous];
+  const joined = {};
+  for (const text of [records.join('\n'), records.join('')]) for (const [kind, amount] of Object.entries(secretFindings(text))) joined[kind] = Math.max(joined[kind] ?? 0, amount);
+  const separate = {};
+  for (const record of records) for (const [kind, amount] of Object.entries(secretFindings(record))) separate[kind] = (separate[kind] ?? 0) + amount;
+  const kinds = new Set();
+  if ((jobLog.logSecretKinds ?? []).includes('private-key') || joined['private-key'] || separate['private-key']) kinds.add('private-key');
+  for (const [kind, amount] of Object.entries(joined)) if (amount > (separate[kind] ?? 0)) kinds.add(kind);
+  return [...kinds].sort();
 }
 
 const jobMatches = (job, source) => job && job.id === source.jobId && job.threadId === source.threadId && job.turnId === source.turnId
@@ -511,9 +530,13 @@ const redactor = homeDir => {
 export function jobLogSummary(jobLog, homeDir = null) {
   if (jobLog?.status !== 'captured') return { status: jobLog?.status ?? 'unavailable', reason: jobLog?.reason ?? null };
   const redact = redactor(homeDir);
+  // 민감 정보 문맥은 실패 명령 추출(20건)·명령별 마스킹 전에 전체 기록으로 판단한다.
+  const withheld = jobLogSecretContext(jobLog);
+  const show = withheld.length ? () => withheldText(withheld) : redact;
   const failed = jobLog.commands.filter(item => item.status !== 'completed' || item.exitCode !== 0);
   return { status: 'captured', reason: null, commands: jobLog.commands.length,
-    failedCommands: failed.slice(0, 20).map(item => ({ command: redact(item.command), status: item.status, exitCode: item.exitCode, truncated: item.truncated })),
+    ...(withheld.length ? { commandsWithheld: withheld } : {}),
+    failedCommands: failed.slice(0, 20).map(item => ({ command: show(item.command), status: item.status, exitCode: item.exitCode, truncated: item.truncated })),
     failedCommandCount: failed.length, unfinished: jobLog.unfinished.length, ambiguous: jobLog.ambiguous.length,
     completed: jobLogCompleted(jobLog), completion: { ...jobLog.completion } };
 }
@@ -713,6 +736,8 @@ export function buildAttentionDraft(input, listLimit = maxListedCommands) {
   // 최종 검사: 인증값은 비식별화 전 글에서도 찾는다(비식별화가 일부를 다른 자리 표시로 바꿔 숨길 수 있음). 게시본 전체는 형식 규칙과
   // 이 기기의 홈·계정·호스트 이름까지 찾는다. 걸리면 게시 가능한 자료로 만들지 않는다. 오류에는 종류별 개수만 담는다.
   const found = { ...secretFindings(`${raw}\n${result.report}`) };
+  // job 로그 전체의 인증값 문맥(여러 명령에 나뉜 개인 키·인증값, 리뷰어 글의 개인 키 표시). 초안에 실린 명령만 보면 표시 없는 키 본문을 놓친다.
+  for (const kind of jobLogSecretContext(jobLog)) found[kind] = Math.max(found[kind] ?? 0, 1);
   for (const [kind, amount] of Object.entries(privacyFindings(body, { local }))) found[kind] = Math.max(found[kind] ?? 0, amount);
   if (privacyKinds(found).length) throw privacyError(found, 'review-attention-privacy');
   return { key, body, sha256: sha256(body), state, redaction };

@@ -2152,3 +2152,95 @@ test('--check-draft 계약: 읽기 전용, 확인 문구 없음, 통과 결과�
   // --check-draft와 --confirm은 함께 받지 않는다(인수 오류).
   assert.equal(await run('--check-draft', draftPath, '--confirm', '1'), 1); assert.match(s.cliErr.at(-1), /^사용법:/);
 });
+
+// ---- PR #50 재리뷰(cdb3250) Medium: 여러 명령 기록에 나뉜 개인 키·인증값 ------------------------------------------------------
+import { jobLogSummary, jobLogSecretContext } from './review-attention.mjs';
+import { withheldText, maskDeep } from './review-privacy.mjs';
+
+const splitAt = s => `[2026-11-22T02:43:${String(s).padStart(2, '0')}.000Z]`;
+const splitRun = (s, command, exit) => [`${splitAt(s)} Running command: ${command}`, `${splitAt(s + 1)} Command ${exit === 0 ? 'completed' : 'failed'}: ${command} (exit ${exit})`];
+const keyBegin = fakeKeyBlock.split('\n')[0];
+const keyEnd = fakeKeyBlock.split('\n').at(-1);
+const splitReport = 'No actionable defects were identified in the changes.';
+// 시작 표시·본문·끝 표시가 서로 다른 기록에 있는 형태(리뷰 지적 재현과 같은 유형).
+const splitScenarios = {
+  '표시·본문·끝이 각각 실패 명령(리뷰 지적)': [...splitRun(10, `printf '${keyBegin}'`, 1), ...splitRun(12, `echo ${fakeKeyLines[0]}`, 1), ...splitRun(14, `printf '${keyEnd}'`, 1)],
+  '표시는 성공 명령, 본문만 실패 명령': [...splitRun(10, `printf '${keyBegin}'`, 0), ...splitRun(12, `echo ${fakeKeyLines[0]}`, 1), ...splitRun(14, `printf '${keyEnd}'`, 0)],
+  '본문 두 줄이 각각 실패 명령': [...splitRun(10, `printf '${keyBegin}'`, 0), ...splitRun(12, `echo ${fakeKeyLines[0]}`, 1), ...splitRun(14, `echo ${fakeKeyLines[1]}`, 1), ...splitRun(16, `printf '${keyEnd}'`, 0)],
+  // 같은 유형 추가 확인: 표시는 리뷰어 글 블록에만 있고 본문은 실패 명령에 있다(cdb3250에서는 관리자 초안이 키 본문을 실은 채 만들어졌다).
+  '표시는 리뷰어 글 블록, 본문은 실패 명령': [...splitRun(12, `echo ${fakeKeyLines[0]}`, 1)],
+};
+const splitExtra = { '표시는 리뷰어 글 블록, 본문은 실패 명령': ['', `${splitAt(30)} Assistant message`, `The file starts with ${keyBegin} and ends with ${keyEnd}.`] };
+const splitJobLog = name => ({ status: 'captured', logSha256: 'f'.repeat(64), capturedAt: '2026-11-22T02:45:00.000Z',
+  ...parseJobCommands(completeJobLog(splitReport, splitScenarios[name], splitExtra[name] ?? []), splitReport) });
+
+test('PR #50 재리뷰 Medium: 개인 키 표시·본문·끝이 서로 다른 명령 기록에 있어도 요약·마스킹 전 전체 기록 문맥으로 판단해 키 본문을 출력하지 않는다', () => {
+  const clean = interpretStoredResult({ v: 4, findings: { critical: 0, high: 0, medium: 0, low: 0, unknown: 0 }, reviewerChecks: [], report: splitReport });
+  const result = { report: splitReport, reviewerChecks: [], checks: [], findings: clean.effectiveFindings };
+  for (const name of Object.keys(splitScenarios)) {
+    const jobLog = splitJobLog(name);
+    // 원본 job 로그 → 명령별 파싱: 명령 하나만으로는 키로 보이지 않는 기록이 있다.
+    assert.ok(jobLog.commands.some(item => item.exitCode !== 0 && !Object.keys(privacyFindings(item.command)).length), `${name}: 단독으로는 찾을 수 없는 본문 명령`);
+    // 전체 기록 문맥: 개인 키로 판단한다.
+    assert.deepEqual(jobLogSecretContext(jobLog), ['private-key'], name);
+    // 요약: 실패 명령 글을 모두 생략한다(표시만 지우고 본문을 남기지 않음). 개수·상태는 그대로 보여 준다.
+    const summary = jobLogSummary(jobLog, home);
+    assert.deepEqual(summary.commandsWithheld, ['private-key'], name);
+    assert.ok(summary.failedCommands.length > 0 && summary.failedCommands.every(item => item.command === withheldText(['private-key'])), name);
+    assert.equal(summary.failedCommandCount, jobLog.commands.filter(item => item.exitCode !== 0).length);
+    // 최종 진단 출력(wrapper)과 review:attention 진단 출력.
+    assertNone(JSON.stringify(attentionOutput(result, ['job-command-failed'], jobLog, home, clean)), keyLeaks, `${name}: wrapper 출력`);
+    assertNone(JSON.stringify(maskDeep({ jobLog: summary }, { context: [splitReport] })), keyLeaks, `${name}: review:attention 출력`);
+    // 관리자 초안: 게시 가능한 자료로 만들지 않는다.
+    assert.throws(() => buildAttentionDraft({ target: { repository: 'owner/repo', number: 1, head: 'a'.repeat(40), base: 'b'.repeat(40), fingerprint: 'c'.repeat(64), policySha: 'd'.repeat(40) },
+      risk: 'high', implementedBy: 'claude', blockers: ['job-command-failed'], ledger: { path: 'x.json', ledgerHash: '0'.repeat(64) }, jobLog, interpretation: clean,
+      result: { v: 4, ...result, source: { jobId: 'job-1', threadId: 't', turnId: 'u', startedAt: 'x', completedAt: 'y', outputHash: 'e'.repeat(64) } } }),
+    error => error.code === 'review-attention-privacy' && error.privacy['private-key'] >= 1 && !JSON.stringify(error.privacy).includes(fakeKeyLines[0].slice(0, 20)), `${name}: 초안`);
+  }
+  // 인증값이 여러 기록에 나뉘어 명령 하나로는 찾을 수 없는 경우도 같은 방식으로 생략한다.
+  const bearer = ['Bea', 'rer'].join('');
+  const tokenLog = { status: 'captured', commands: [{ at: 'a', command: `echo ${bearer}`, status: 'failed', exitCode: 1, truncated: false },
+    { at: 'b', command: `${'Qw3rTy7uIoP9aSdF2gHjK5lZxC8vBn'}`, status: 'failed', exitCode: 1, truncated: false }], unfinished: [], ambiguous: [], completion: {}, logSecretKinds: [] };
+  assert.deepEqual(jobLogSecretContext(tokenLog), ['bearer-token']);
+  assert.ok(jobLogSummary(tokenLog).failedCommands.every(item => item.command === withheldText(['bearer-token'])));
+  // 한 명령 안에 온전히 있는 인증값은 명령별 마스킹으로 가린다(나뉜 인증값 목록에는 넣지 않음).
+  assert.deepEqual(jobLogSecretContext({ ...tokenLog, commands: [{ ...tokenLog.commands[1], command: `${bearer} ${'Qw3rTy7uIoP9aSdF2gHjK5lZxC8vBn'}` }] }), []);
+  // 인증값이 없는 일반 실패 명령은 그대로 보여 준다(이전 출력 유지).
+  const plain = { status: 'captured', commands: [{ at: 'a', command: 'npm run test', status: 'failed', exitCode: 1, truncated: false }], unfinished: [], ambiguous: [], completion: {}, logSecretKinds: [] };
+  assert.deepEqual(jobLogSecretContext(plain), []);
+  assert.equal(jobLogSummary(plain).failedCommands[0].command, 'npm run test');
+  assert.equal(jobLogSummary(plain).commandsWithheld, undefined);
+});
+
+test('PR #50 재리뷰 통합: 개인 키·Basic 인증값이 여러 job 기록에 나뉜 리뷰를 실제 CLI 진입점으로 처리해도 화면·초안·GitHub 요청에 남지 않는다', async t => {
+  const fakeBasic = Buffer.from([['fake', 'user'].join('-'), ['not', 'a', 'pass'].join('-')].join(':')).toString('base64');
+  const authHeader = ['Author', 'ization'].join('');
+  const events = [
+    ...splitRun(10, `printf '${keyBegin}'`, 1), ...splitRun(12, `echo ${fakeKeyLines[0]}`, 1), ...splitRun(14, `printf '${keyEnd}'`, 1),
+    ...splitRun(16, `curl -H '{"${authHeader}":"Basic ${fakeBasic}"}' https://example.test`, 22),
+  ];
+  const s = await setup(t, { report: splitReport, log: completeJobLog(splitReport, events) });
+  const run = (...extra) => runAttentionCli({ argv: ['owner/repo', '1', ...extra], gh: args => { s.ghCalls.push(args); return s.f.gh(args); }, git: gitFor(s),
+    homeDir: home, hostname: fixtureHost, cwd: s.directory, out: text => s.cliOut.push(JSON.parse(text)), err: text => s.cliErr.push(text) });
+  // review:publish: job 기록 실패로 자동 게시 차단, 원본 ledger·job 로그 사본은 로컬에 그대로 둔다.
+  assert.equal(await s.publish({ cwd: s.directory }), 2);
+  const ledgerText = readFileSync(s.ledgerPath, 'utf8');
+  assert.ok(JSON.parse(readFileSync(`${s.ledgerPath}.job-log.json`, 'utf8')).log.includes(fakeKeyLines[0]));
+  const out = s.outputs[0];
+  assert.ok(out.blockers.includes('job-command-failed'));
+  // 개인 키는 기록에 나뉘어 문맥으로 생략한다. Basic 인증값은 한 명령 안에 있어 단독으로 찾는다(나뉜 인증값 목록에는 없고, 함께 생략된다).
+  assert.deepEqual(out.jobLog.commandsWithheld, ['private-key']);
+  assert.equal(out.adminDraft.state, 'privacy-blocked'); assert.match(out.adminDraft.reason, /private-key/);
+  const leaks = [...keyLeaks, fakeBasic, fakeBasic.slice(0, 12)];
+  assertNone(JSON.stringify(s.outputs), leaks, 'wrapper 출력');
+  // review:attention: 초안을 만들지 않고 종류만 알린다. --check-draft도 같은 기준으로 거부한다.
+  assert.equal(await run(), 1); assert.match(s.cliErr.at(-1), /private-key/);
+  writeFileSync(join(s.directory, 'draft.md'), '# 독립 리뷰 보고서\n');
+  assert.equal(await run('--check-draft', 'draft.md'), 1);
+  assertNone([...s.cliErr, JSON.stringify(s.cliOut)].join('\n'), leaks, 'review:attention 출력');
+  assert.deepEqual(s.files().filter(name => name.includes('.attention-')), []);
+  // GitHub 쓰기·dispatch 0건, gh 호출 인자에도 값 없음. 원본 ledger는 그대로다.
+  assert.deepEqual(writes(s.ghCalls), []); assert.equal(s.f.dispatches.length, 0);
+  assertNone(JSON.stringify(s.ghCalls), leaks, 'gh 호출');
+  assert.equal(readFileSync(s.ledgerPath, 'utf8'), ledgerText);
+});

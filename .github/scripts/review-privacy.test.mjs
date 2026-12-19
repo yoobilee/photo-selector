@@ -549,6 +549,9 @@ const perfInputs = [
   ['계정 뒤 낱말', 'C:\\Users\\', 'a ', ''], ['~ 반복', '', '~a', ''], ['user_id 뒤 공백', 'user_id', ' ', 'x'],
   ['이메일 도메인', 'a@b', '.c1', ''], ['git 주소 앞부분', 'git@', 'aa.', ''], ['URL 인증 정보', 'a://b:', ':', ''],
   ['인코딩 탐지 사본', '', '%25', ''], ['HTML 엔티티 사본', '', '&amp;', ''],
+  // cdb3250 재리뷰 후속(Basic 인증값·이스케이프 슬래시 URL 인증 정보 규칙): 헤더 뒤 공백·따옴표·이스케이프 줄바꿈 반복, 끝나지 않는 값.
+  ['Basic 헤더 뒤 공백', 'Authorization:', ' ', 'x'], ['Basic 헤더 이스케이프 따옴표', 'Authorization', '\\"', ':'], ['Basic 이스케이프 줄바꿈', 'Authorization:', '\\n ', 'Basic'],
+  ['Basic 값 반복', '', 'Basic aB3 ', ''], ['URL 이스케이프 슬래시', 'a:', '\\/', 'x'],
   // 정상 입력: 완성된 경로·이메일이 섞인 문장.
   ['정상 경로 문장', '', 'see C:\\Users\\tester\\a.ts:3 and /home/dev/x and \\\\nas\\s\\Users\\bob\\y, mail a@example.com. ', ''],
 ];
@@ -605,4 +608,97 @@ test('PR #50 재리뷰 Medium: 구분자 토큰을 하나로 읽도록 바꿔도
     assert.deepEqual(privacyFindings(expected), {}, expected);
   }
   // 구분자만 길게 이어진 글을 바꾸지 않는지는 위 별도 프로세스 측정에서 확인한다(수정 전 코드에서는 이 입력이 끝나지 않아 여기서 실행하면 테스트가 멈춘다).
+});
+
+// ---- PR #50 재리뷰(cdb3250) High: 표현 방식이 달라도 Basic 인증값을 찾는다 ---------------------------------------------------------
+// 가짜 인증값은 실행 중에 조립한다(실제 인증 정보 아님). 테스트는 값을 디코딩하거나 출력하지 않고, 결과에 원래 base64가 남는지만 본다.
+const fakeBasic = Buffer.from([['fake', 'user'].join('-'), ['not', 'a', 'pass'].join('-')].join(':')).toString('base64');
+const authHeader = ['Author', 'ization'].join('');
+const basicTextCases = [
+  ['HTTP 헤더', `${authHeader}: Basic ${fakeBasic}`],
+  ['대소문자·공백', `authorization :   basic ${fakeBasic}`],
+  ['curl -H', `curl -H "${authHeader}: Basic ${fakeBasic}" https://example.test`],
+  ['Proxy 헤더', `Proxy-${authHeader}: Basic ${fakeBasic}`],
+  ['JSON(리뷰 지적)', `{"${authHeader}":"Basic ${fakeBasic}"}`],
+  ['JSON 공백', `{ "${authHeader}" : "Basic ${fakeBasic}" }`],
+  ['작은따옴표 객체', `{'${authHeader}': 'Basic ${fakeBasic}'}`],
+  ['이스케이프 JSON', JSON.stringify(JSON.stringify({ [authHeader]: `Basic ${fakeBasic}` }))],
+  ['이중 이스케이프 JSON', JSON.stringify(JSON.stringify(JSON.stringify({ [authHeader]: `Basic ${fakeBasic}` })))],
+  ['배열 쌍', JSON.stringify([[authHeader, `Basic ${fakeBasic}`]])],
+  ['여러 줄', `${authHeader}:\n    Basic ${fakeBasic}`],
+  ['이스케이프 줄바꿈', `${authHeader}:\\n  Basic ${fakeBasic}`],
+  ['YAML', `headers:\n  ${authHeader}: "Basic ${fakeBasic}"`],
+  ['URL 인코딩', `${authHeader}%3A%20Basic%20${fakeBasic}`],
+  ['헤더 이름 없는 값', `token was Basic ${fakeBasic} here`],
+  ['코드 표기', `\`${authHeader}: Basic ${fakeBasic}\``],
+];
+
+test('PR #50 재리뷰 High: Basic 인증값은 헤더·JSON·이스케이프·따옴표·대소문자·줄바꿈 표현이 달라도 최종 검사·진단 마스킹·전송 전 검사에서 막힌다', () => {
+  for (const [name, text] of basicTextCases) {
+    assert.ok(secretFindings(text)['basic-auth'] >= 1, `${name}: 최종 검사`);
+    assert.ok(privacyFindings(text)['basic-auth'] >= 1, `${name}: 게시 검사`);
+    assert.ok(!maskForDisplay(text).includes(fakeBasic), `${name}: 화면 출력`);
+    assert.ok(!JSON.stringify(maskDeep({ report: text, nested: [{ text }] })).includes(fakeBasic), `${name}: 진단 출력`);
+    assert.throws(() => assertNoPrivacy({ result: { report: text } }), error => error.privacy['basic-auth'] >= 1, `${name}: 전송 전 검사`);
+  }
+  // 객체 키와 값에 나뉜 경우, 중첩 객체·배열, 여러 원소에 나뉜 경우.
+  const objects = [
+    ['키/값', { headers: { [authHeader]: `Basic ${fakeBasic}` } }],
+    ['중첩 배열 쌍', { request: { headers: [[authHeader, `Basic ${fakeBasic}`]] } }],
+    ['원소 분리', { lines: [`${authHeader}:`, `Basic ${fakeBasic}`] }],
+  ];
+  for (const [name, value] of objects) {
+    assert.ok(privacyFindingsDeep(value)['basic-auth'] >= 1, `${name}: 검사`);
+    assert.ok(!JSON.stringify(maskDeep(value)).includes(fakeBasic), `${name}: 진단 출력`);
+    assert.throws(() => assertNoPrivacy(value), error => error.privacy['basic-auth'] >= 1, `${name}: 전송 전 검사`);
+  }
+  // 오류에는 종류별 개수만 담고 값을 담지 않는다. 디코딩한 사용자 이름도 어디에도 나타나지 않는다.
+  try { assertNoPrivacy({ report: basicTextCases[4][1] }); } catch (error) { assert.ok(!JSON.stringify({ message: error.message, privacy: error.privacy }).includes(fakeBasic)); }
+  assert.ok(!maskForDisplay(basicTextCases[4][1]).includes('fake-user'));
+});
+
+test('PR #50 재리뷰 High: 헤더 이름 없는 Basic 값 규칙은 base64 모양 토큰만 찾고 일반 문장은 그대로 둔다', () => {
+  for (const text of ['Basic auth is used', 'basic usage', 'Basic HTTP authentication', 'Basic configuration options', 'Basic and Bearer schemes',
+    'the Basic scheme', 'Basic Latin block', 'BASIC programs', 'Basic test passes', 'Basic usage: npm run test', 'Basic JavaScript', 'Basic McDonalds']) {
+    assert.deepEqual(secretFindings(text), {}, text);
+    assert.equal(maskForDisplay(text), text, text);
+  }
+});
+
+test('PR #50 재리뷰 후속: Basic 외 기존 인증값 형식도 JSON·이스케이프 JSON·이스케이프 슬래시 표현에서 막힌다', () => {
+  const j = (...parts) => parts.join('');
+  const body = n => Array.from({ length: n }, (_, i) => 'Qw3rTy7uIoP9aSdF2gHjK5lZxC8vBnM1'[(i * 5 + 1) % 32]).join('');
+  const pass = ['n0t', 'Real', 'Pw9'].join('');
+  const values = [
+    ['github-token', j('gh', 'p_', body(36))], ['api-key', j('sk', '-', body(32))], ['google-api-key', j('AI', 'za', body(35))], ['npm-token', j('np', 'm_', body(36))],
+    ['slack-token', j('xo', 'xb-', body(24))], ['aws-key', j('AK', 'IA', 'ABCDEFGHIJKLMNOP')], ['bearer-token', j('Bea', 'rer ', body(32))],
+    ['jwt', j('ey', 'J', body(20), '.', 'ey', 'J', body(20), '.', body(20))], ['url-credential', j('https://', 'fakeuser:', pass, '@localhost:8080/x')],
+  ];
+  for (const [kind, value] of values) {
+    for (const text of [value, JSON.stringify({ token: value }), JSON.stringify(JSON.stringify({ token: value })), JSON.stringify(JSON.stringify(JSON.stringify({ token: value })))]) {
+      assert.ok(secretFindings(text)[kind] >= 1, `${kind}: ${text.length}`);
+      assert.ok(!JSON.stringify(maskDeep({ a: { b: [text] } })).includes(kind === 'url-credential' ? pass : value.split(' ').at(-1)), `${kind}: 진단 출력`);
+    }
+  }
+  // 재현: JSON 이스케이프 슬래시(`:\/\/`)의 URL 인증 정보는 이메일 모양이 아닌 호스트(localhost:8080)에서 어떤 규칙에도 걸리지 않았다.
+  const escaped = `{"u":"https:\\/\\/fakeuser:${pass}@localhost:8080\\/x"}`;
+  assert.ok(secretFindings(escaped)['url-credential'] >= 1);
+  assert.ok(!maskForDisplay(escaped).includes(pass));
+  assert.throws(() => assertNoPrivacy({ r: escaped }), error => error.privacy['url-credential'] >= 1);
+});
+
+test('PR #50 재리뷰 후속: 축약·분리로 형식이 깨진 인증값 조각은 원래 문맥(원문·전체 자료)으로 찾아 진단 출력에 남기지 않는다', () => {
+  const token = ['gh', 'p_', 'Qw3rTy7uIoP9aSdF2gHjK5lZxC8vBnM1Ab4c'].join('');
+  // parser 발췌(197자)처럼 인증값 중간에서 잘린 글: 단독으로는 형식이 깨져 찾을 수 없다.
+  const report = `${'x'.repeat(180)} ${token} more words here.`;
+  const clipped = `${report.slice(0, 197)}...`;
+  assert.deepEqual(secretFindings(clipped), {});
+  const printed = JSON.stringify(maskDeep({ excerpt: clipped }, { context: [report] }));
+  assert.ok(!printed.includes(token.slice(0, 12)) && !printed.includes(clipped.slice(-12, -3)), printed);
+  assert.ok(printed.includes('[출력 생략: 인증값 형식(github-token)'));
+  // 여러 원소에 나뉜 경우: 나뉘기 전 글을 context로 넘기면 두 조각 모두 생략한다. context 없이 원소만 있으면 형식으로 찾을 수 없다(한계, 문서 기록).
+  const split = JSON.stringify(maskDeep({ lines: [`token ${token.slice(0, 20)}`, `${token.slice(20)} end`] }, { context: [`token ${token} end`] }));
+  assert.ok(!split.includes(token.slice(20)) && !split.includes(token.slice(4, 20)), split);
+  // 문맥에 인증값이 없으면 일반 글은 그대로 보인다(8자 조각이 우연히 같은 글만 생략될 수 있음: 한계).
+  assert.equal(maskDeep({ text: 'plain words only' }, { context: ['nothing secret here'] }).text, 'plain words only');
 });

@@ -201,6 +201,15 @@ const replaceKeyBlocks = (text, blocks, replacement) => {
   for (const [at, end] of blocks) { value += text.slice(from, at) + replacement; from = end; }
   return value + text.slice(from);
 };
+// Basic 인증값(cdb3250 리뷰 High). 헤더 이름·값의 표현(따옴표·JSON 이스케이프 따옴표 `\"`·이스케이프 줄바꿈 `\n`·대소문자·공백·줄바꿈,
+// 배열 쌍 `["Authorization","Basic …"]`)이 달라도 같은 인증값으로 찾는다. 헤더 이름 없이 값만 있어도(객체 키·값이 나뉜 경우, 다른 기록에 나뉜 경우)
+// base64 모양이고 낱말이 아닌 토큰(4의 배수 길이, 숫자·`+`·`/`·`=` 또는 소문자 뒤 대문자 포함)이면 찾는다. 인증값을 디코딩하지 않는다.
+// 구분 기호 반복은 서로 겹치지 않는다(공백 / 역슬래시+n·r·t / 역슬래시 0~3개+따옴표는 첫 두 글자에서 갈린다).
+const anyCase = word => word.replace(/[a-z]/g, letter => `[${letter}${letter.toUpperCase()}]`);
+const quoteMark = String.raw`\\{0,3}["']`;
+const basicGap = String.raw`(?:\s|\\[nrt])+`;
+const basicHeader = String.raw`\b${anyCase('authorization')}(?:${quoteMark}\s*[:=,]|\s*[:=])(?:\s|\\[nrt]|${quoteMark})*${anyCase('basic')}${basicGap}[A-Za-z0-9+/]{8,}={0,2}`;
+const basicValue = String.raw`\b${anyCase('basic')}${basicGap}(?=[A-Za-z0-9+/]*(?:[0-9+/]|[a-z][A-Z]|=))(?:[A-Za-z0-9+/]{4}){2,}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?(?![A-Za-z0-9+/=])`;
 const secretRules = [
   ['github-token', /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g],
   ['api-key', /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}/g],
@@ -210,10 +219,11 @@ const secretRules = [
   ['aws-key', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g],
   ['private-key', privateKeyMarks],
   ['bearer-token', /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*/gi],
-  ['basic-auth', /\bAuthorization\s*[:=]\s*["']?Basic\s+[A-Za-z0-9+/]{8,}={0,2}/gi],
+  ['basic-auth', new RegExp(`${basicHeader}|${basicValue}`, 'g')],
   ['jwt', /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g],
-  // URL scheme은 32자까지만 본다(긴 `a.a.a…` 글에서 위치마다 끝까지 읽는 제곱 시간 방지).
-  ['url-credential', /\b[a-z][a-z0-9+.-]{0,31}:\/\/[^\s\/:@"'`]+:[^\s\/@"'`]+@/gi],
+  // URL scheme은 32자까지만 본다(긴 `a.a.a…` 글에서 위치마다 끝까지 읽는 제곱 시간 방지). JSON 이스케이프 슬래시(`:\/\/`, 이중 이스케이프 포함)도
+  // 받는다(cdb3250 재리뷰 후속 점검: `https:\/\/user:pass@localhost`는 이메일 규칙에도 걸리지 않아 그대로 남았다).
+  ['url-credential', /\b[a-z][a-z0-9+.-]{0,31}:(?:\\{0,3}\/){2}[^\s\/:@"'`\\]+:[^\s\/@"'`]+@/gi],
 ];
 
 const countMatches = (text, pattern) => {
@@ -388,16 +398,60 @@ export function maskForDisplay(text) {
   return redactForPosting(value).text;
 }
 
+// 원문(문맥)에서 찾은 인증값의 값 부분 조각(8자). 요약·축약(예: parser 발췌 197자)·분리·키/값 나눔으로 형식이 깨져 단독으로는 찾을 수 없는
+// 인증값 일부가 출력에 남는지 확인하는 데만 쓴다(cdb3250 재리뷰 후속 점검). 값은 돌려주거나 출력하지 않는다. 8자 미만 조각은 찾지 않는다(한계).
+const fragmentLength = 8;
+const headerPart = /^(?:[\s\S]*?\b[Bb][Ee][Aa][Rr][Ee][Rr]|[\s\S]*?\b[Bb][Aa][Ss][Ii][Cc])(?:\s|\\[nrt])+/;
+const secretValue = (kind, match) => kind === 'url-credential' ? match.slice(match.indexOf(':', match.lastIndexOf('/') + 1) + 1, -1)
+  : kind === 'bearer-token' || kind === 'basic-auth' ? match.replace(headerPart, '') : match;
+// 조각 → 그 조각이 나온 인증값 종류. 생략 표시에는 원래 종류를 쓴다.
+function secretFragmentSet(texts) {
+  const fragments = new Map();
+  const addAs = kind => value => { for (let at = 0; at + fragmentLength <= value.length; at++) fragments.set(value.slice(at, at + fragmentLength), kind); };
+  for (const text of texts) {
+    for (const view of detectionViews(text).views) {
+      for (const [kind, pattern] of secretRules) {
+        if (kind === 'private-key') {
+          for (const [at, end] of scanPrivateKeys(view).blocks) for (const [run] of view.slice(at, end).matchAll(/[A-Za-z0-9+/=]{16,}/g)) addAs(kind)(run);
+          continue;
+        }
+        pattern.lastIndex = 0;
+        for (const [match] of view.matchAll(pattern)) addAs(kind)(secretValue(kind, match));
+      }
+    }
+  }
+  return fragments;
+}
+const fragmentKind = (text, fragments) => {
+  if (!fragments.size) return null;
+  for (let at = 0; at + fragmentLength <= text.length; at++) {
+    const kind = fragments.get(text.slice(at, at + fragmentLength));
+    if (kind) return kind;
+  }
+  return null;
+};
 // 키 본문처럼 보이는 글(대문자·소문자·숫자 또는 +/가 섞인 40자 이상 base64 연속). 출력 자료 어딘가에 개인 키 표시가 있을 때만 쓴다.
 const keyMaterial = text => [...String(text).matchAll(/[A-Za-z0-9+/]{40,}/g)].some(([run]) => /[A-Z]/.test(run) && /[a-z]/.test(run) && /[0-9+/]/.test(run));
 // 객체 전체를 화면 출력용으로 가린다. 값과 키를 모두 가린다(가린 키가 겹치면 번호를 붙여 값을 잃지 않음).
 // - 개인 키가 배열 원소 여러 개에 걸치면(줄 단위 발췌·명령 목록) BEGIN 원소부터 END 원소까지, END가 없으면 배열 끝까지 원소 전체를 가린다.
 //   앞선 BEGIN 없이 END가 나오면 그 앞 원소도 모두 가린다(본문이 앞 원소에 있을 수 있음).
 // - 출력 자료(또는 context로 넘긴 원문)에 개인 키 표시가 하나라도 있으면 키 본문처럼 보이는 글도 가린다.
+// - 가린 뒤에도 원문·출력 자료 전체(문자열 목록, JSON 직렬화)에서 찾은 인증값의 조각(8자 이상)이 남은 글은 전체를 표시하지 않는다.
+//   축약된 발췌, 키와 값이 나뉜 객체, 여러 원소로 나뉜 글처럼 단독으로는 형식이 깨진 인증값도 원래 위치의 문맥으로 찾는다.
 export function maskDeep(value, { context = [] } = {}) {
-  const keyContext = [...collectStrings(value), ...context.map(String)].some(text => Boolean(secretFindings(text)['private-key']));
+  const sources = [...collectStrings(value), ...context.map(String)];
+  const keyContext = sources.some(text => Boolean(secretFindings(text)['private-key']));
+  // 구분 없이 이은 글은 쓰지 않는다(이웃한 키·값이 개인 키·토큰 연속에 붙어 일반 글까지 조각이 됨). 원소에 나뉜 인증값은 원래 글을 context로 넘겨 찾는다.
+  let serialized = '';
+  try { serialized = JSON.stringify(value) ?? ''; } catch { serialized = ''; }
+  const fragments = secretFragmentSet([...sources, sources.join('\n'), serialized]);
+  const display = text => {
+    const masked = maskForDisplay(text);
+    const kind = fragmentKind(masked, fragments);
+    return kind ? withheldText([kind]) : masked;
+  };
   const maskKey = (target, key) => {
-    const base = maskForDisplay(key);
+    const base = display(key);
     let name = base;
     for (let index = 2; Object.hasOwn(target, name); index++) name = `${base}#${index}`;
     return name;
@@ -414,7 +468,7 @@ export function maskDeep(value, { context = [] } = {}) {
   };
   const walk = item => {
     if (typeof item === 'string') {
-      const masked = maskForDisplay(item);
+      const masked = display(item);
       return keyContext && keyMaterial(masked) ? withheldText(['private-key']) : masked;
     }
     if (Array.isArray(item)) {
