@@ -1,12 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir, hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createGitHub } from './merge-pr-core.mjs';
 import { collectReviewPacket, reportRequest, renderEvidenceReport, prepareLocalConfirmation, maxRequestBytes } from './review-evidence.mjs';
 import { pluginResultVersion } from './review-evidence-source.mjs';
+import { localIdentifiers, assertNoPrivacy, privacySummary } from './review-privacy.mjs';
 
 export const usage = '사용법: npm run review:prepare -- owner/repo PR번호 [--result 결과.json] [--output 자료.json] [--dispatch|--confirmation]';
 export function parseEvidenceArgs(argv) {
@@ -33,7 +34,7 @@ export function createEvidenceGitHub(gh, repository) {
 }
 
 export async function runEvidenceCli({ argv, gh, readFile = readFileSync, out = console.log, err = console.error,
-  beforeDispatch = async () => {} }) {
+  beforeDispatch = async () => {}, privacyLocal = localIdentifiers({ homeDir: homedir(), hostname: hostname() }) }) {
   const options = parseEvidenceArgs(argv);
   if (!options) { err(usage); return 1; }
   try {
@@ -64,9 +65,15 @@ export async function runEvidenceCli({ argv, gh, readFile = readFileSync, out = 
       if (!report && result?.v !== pluginResultVersion) throw new Error('유효한 리뷰 결과 없음');
       // 기본 브랜치 도입 전에는 등록을 요청하지 않는다. 임의 ref·workflow·token을 지정하는 옵션이 없다.
       await github.rest.repos.getContent({ path: '.github/workflows/review-evidence.yml', ref: state.defaultBranch });
+      // GitHub로 보내는 요청 전체(직렬화한 바이트와 그 안의 모든 문자열)의 개인정보·인증값 검사(Issue #49). 임시 파일·게시 기록·요청 전에 한다.
+      // review:publish wrapper와 review:prepare --dispatch가 모두 이 경로로만 요청한다. 걸리면 요청하지 않는다(서버 측 검사는 49-B).
+      const request = reportRequest(packet, result);
+      const requestText = JSON.stringify(request);
+      assertNoPrivacy(request, { local: privacyLocal });
+      assertNoPrivacy(requestText, { local: privacyLocal });
       const path = join(tmpdir(), `photo-selector-review-request-${randomUUID()}.json`);
       try {
-        writeFileSync(path, JSON.stringify(reportRequest(packet, result)), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        writeFileSync(path, requestText, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
         // Finish all preparation before the wrapper records an irreversible request attempt.
         await beforeDispatch({ packet, state });
         gh(['workflow', 'run', 'review-evidence.yml', '--repo', options.repository, '--ref', state.defaultBranch,
@@ -77,8 +84,12 @@ export async function runEvidenceCli({ argv, gh, readFile = readFileSync, out = 
       out('보고서 등록 workflow를 요청했습니다. 요청은 등록 완료·관리자 확인·게이트 통과가 아닙니다. 중복 요청 전 실제 실행 결과를 확인하세요.');
     }
     return 0;
-  } catch {
-    // 원시 오류·API 응답·결과 파일·인증값을 에러 로그에 쓰지 않는다.
+  } catch (error) {
+    // 원시 오류·API 응답·결과 파일·인증값을 에러 로그에 쓰지 않는다. 개인정보 차단은 종류별 개수만 알린다.
+    if (error?.code === 'review-privacy-blocked') {
+      err(`등록 요청 중단: 요청 자료에서 개인정보·인증값 형식이 발견되어 GitHub로 보내지 않았습니다(검출 종류: ${privacySummary(error.privacy)}). 발견한 값은 출력하지 않습니다.`);
+      return 1;
+    }
     err('리뷰 자료 준비/등록 요청 실패: 입력·최신성·정책·전체 조회·출처를 확인하세요. 자동 재시도·승인·병합하지 않습니다.');
     return 1;
   }
