@@ -615,7 +615,8 @@ README에서 옮긴 내용입니다. 정책의 기준은 [AGENTS.md](../AGENTS.m
 
 Claude Code로 구현한 변경은 [Codex plugin for Claude Code](https://github.com/openai/codex-plugin-cc)로 독립 리뷰를 요청할 수 있습니다. 플러그인은 개발자 컴퓨터에 선택적으로 설치합니다.
 
-- 이 저장소의 `.codex/config.toml`이 Codex 모델(`gpt-6.1-sol`)과 추론 강도(`high`)를 지정합니다. Codex가 이 프로젝트를 신뢰된 프로젝트로 인식할 때만 적용됩니다.
+- 이 저장소의 `.codex/config.toml`이 Codex 모델(`gpt-6.2-sol`)과 기본 추론 강도(`medium`)를 지정합니다. Codex가 이 프로젝트를 신뢰된 프로젝트로 인식할 때만 적용됩니다.
+- 고위험 변경의 독립 리뷰는 추론 강도 `high`를 사용합니다. 플러그인과 wrapper는 위험도에 따라 추론 강도를 바꾸지 않으므로, 리뷰 실행 전에 `model_reasoning_effort`를 `high`로 수동 설정하고 리뷰가 끝나면 `medium`으로 복원합니다. 설정에는 리뷰가 실제로 사용한 모델·추론 강도가 기록되지 않습니다.
 - 역할은 **Claude 구현 → 구현에 참여하지 않은 Codex 검토 → Claude 수정 → 필요한 재검토**로 나눕니다.
 - 이 검토는 구현 세션 안에서 진행합니다. 구현과 로컬 검사가 끝나면 Claude가 플러그인 리뷰어(`/codex:review --base main`과 같은 리뷰어)를 실행하고, 수정한 뒤 바뀐 head만 다시 검토합니다.
 - 자동 리뷰(Stop 리뷰 게이트, 저장소 전체 Automatic reviews)는 위 검토와 중복되므로 끕니다.

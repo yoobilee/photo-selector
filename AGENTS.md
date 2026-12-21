@@ -174,7 +174,7 @@
 - 사용 여부: 기본 게이트 제공, AI 실행 연동은 프로젝트별 선택
 - 추가 API 과금: 사용 안 함
 - 게이트 가변 설정: `.ai/review-config.json` (위험 경로·중간 위험 정책·사람 구현 시 기본 reviewer). 검사 이름 `independent-review`와 GitHub Actions 앱 출처 검증은 고정 계약이다.
-- 리뷰 도구·신뢰할 작성자 식별 정보: Claude 구현 PR의 기본 Codex 검토는 구현 세션 안에서 진행한다. Claude가 구현과 로컬 검증을 마친 뒤 개발자 로컬 Claude Code의 Codex 플러그인 리뷰어(`/codex:review --base main`, 또는 같은 리뷰어를 부르는 `codex-companion.mjs review --wait --base main`)를 실행한다. 지적을 수정한 뒤에는 바뀐 head만 다시 검토한다. 이 결과가 게이트 보고서의 기본 근거다. 같은 base/head는 다시 검토하지 않으며, 실행 중·스킵·한도 초과는 검토 완료가 아니다. 모델·추론 강도는 `.codex/config.toml`(`gpt-6.1-sol`, `high`)을 따르며 ChatGPT 구독 인증만 사용한다. 결과는 사람이 확인한다.
+- 리뷰 도구·신뢰할 작성자 식별 정보: Claude 구현 PR의 기본 Codex 검토는 구현 세션 안에서 진행한다. Claude가 구현과 로컬 검증을 마친 뒤 개발자 로컬 Claude Code의 Codex 플러그인 리뷰어(`/codex:review --base main`, 또는 같은 리뷰어를 부르는 `codex-companion.mjs review --wait --base main`)를 실행한다. 지적을 수정한 뒤에는 바뀐 head만 다시 검토한다. 이 결과가 게이트 보고서의 기본 근거다. 같은 base/head는 다시 검토하지 않으며, 실행 중·스킵·한도 초과는 검토 완료가 아니다. 모델·추론 강도는 `.codex/config.toml`(기본 `gpt-6.2-sol`, `medium`)을 따르며 ChatGPT 구독 인증만 사용한다. 고위험 변경의 독립 리뷰는 `high`를 사용한다. 추론 강도는 위험도에 따라 자동 전환되지 않으므로 리뷰 실행 전에 `.codex/config.toml`의 `model_reasoning_effort`를 `high`로 수동 설정하고, 리뷰 종료 후 `medium`으로 복원한다. 결과는 사람이 확인한다.
 - 별도 Codex CLI 독립 리뷰: 새 Codex 세션, `codex exec`·`codex review`, `.ai/prompts/independent-pr-review.md`를 쓰는 추가 독립 리뷰와 그 보고서 파일은 사용자가 직접 요청할 때만 만든다. 구현 Agent가 스스로 추가 리뷰 세션을 열거나 리뷰를 중복 실행하지 않는다. Codex가 구현에도 참여해 위 검토가 독립 검증이 될 수 없으면 추가 리뷰를 임의로 실행하지 말고 사용자에게 알린다.
 - 로컬 자동 리뷰: Codex 플러그인 Stop 리뷰 게이트와 Codex GitHub Automatic reviews 모두 사용 안 함. 켜면 위 검토와 중복된다.
 - 게이트 완료 기준: 최신 fingerprint·보고서 근거·관리자 확인, critical/high/medium 미해결 0건
